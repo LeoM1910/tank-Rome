@@ -1,0 +1,1 @@
+const e=["original","elite","strengthened","awakened","alpha"],a={original:"原始版",elite:"精良版",strengthened:"顶配版",awakened:"觉悟版",alpha:"αTank"},n={original:"保留旧版行为，节奏较慢",elite:"主动寻敌、预判闪避，适合熟悉基本操作",strengthened:"擅长追击、反弹射击和躲弹，适合有经验的玩家",awakened:"竞技难度：武器战术、近身压迫与团队配合",alpha:"最高难度：快速闪避、精准交火与团队集火"};export{a as A,n as a,e as b};

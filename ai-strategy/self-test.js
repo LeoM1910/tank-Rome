@@ -1,0 +1,492 @@
+import * as engine from "../assets/ai-CTuJcFfW.js";
+
+const resultNode = document.querySelector("#result");
+const lines = [];
+let failed = 0;
+
+function check(name, condition, detail = "") {
+  if (!condition) failed += 1;
+  lines.push(`${condition ? "PASS" : "FAIL"}  ${name}${detail ? ` — ${detail}` : ""}`);
+}
+
+function tank(slot, x, y, angle = 0, overrides = {}) {
+  return {
+    slot,
+    team: null,
+    alive: true,
+    cloak: 0,
+    turretCloaked: false,
+    isBot: true,
+    aiKind: "strengthened",
+    frozen: 0,
+    cool: 0,
+    overheat: 0,
+    utilityCooldown: 0,
+    utilityQueue: [],
+    weapon: "shell",
+    ammo: -1,
+    x,
+    y,
+    angle,
+    speed: 0,
+    shield: 0,
+    fireHeld: false,
+    collapsed: 0,
+    expanded: 0,
+    laserCharge: 0,
+    ai: {},
+    ...overrides,
+  };
+}
+
+function world(seed = 19) {
+  const maze = engine.v(2, seed);
+  return {
+    mode: "ffa",
+    players: 2,
+    round: 1,
+    maze,
+    tick: 10,
+    time: 1,
+    tanks: [],
+    turrets: [],
+    puppets: [],
+    crates: [],
+    bullets: [],
+    mines: [],
+    smokes: [],
+    electricArcs: [],
+  };
+}
+
+function openWorld() {
+  const cols = 6;
+  const rows = 6;
+  return {
+    mode: "ffa",
+    players: 2,
+    round: 1,
+    maze: {
+      cols,
+      rows,
+      cell: 80,
+      width: cols * 80,
+      height: rows * 80,
+      vWalls: new Uint8Array((cols + 1) * rows),
+      hWalls: new Uint8Array(cols * (rows + 1)),
+      boxes: new Float32Array(0),
+    },
+    tick: 10,
+    time: 1,
+    tanks: [],
+    turrets: [],
+    puppets: [],
+    crates: [],
+    bullets: [],
+    mines: [],
+    smokes: [],
+    electricArcs: [],
+  };
+}
+
+function center(maze, col, row) {
+  return { x: col * 80 + 40, y: row * 80 + 40 };
+}
+
+function baseInput(overrides = {}) {
+  return { throttle: 0.7, steer: 0.15, fire: true, ...overrides };
+}
+
+try {
+  const api = engine.__tankFortAI;
+  check("strategy hook is exported", api?.version === "2026.12.15-ai-strategy-3");
+
+  {
+    const w = world();
+    const bot = tank(0, 50, 50, 0, {
+      weapon: "demolition",
+      utilityQueue: [],
+      aiKind: "original",
+    });
+    w.tanks = [bot];
+    const input = baseInput();
+    check(
+      "original AI remains untouched",
+      api.apply(w, bot, input) === input &&
+        input.fire === true,
+    );
+  }
+
+  {
+    const w = world();
+    const bot = tank(1, 100, 100, 0, {
+      weapon: "demolition",
+      utilityQueue: ["demolition"],
+    });
+    w.tanks = [bot];
+    const decision = api.apply(w, bot, baseInput());
+    check(
+      "demolition does not waste itself without a target",
+      decision.fire === false,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = world(19);
+    const bot = tank(0, 0, 0, 0, {
+      weapon: "demolition",
+      utilityQueue: ["demolition"],
+    });
+    const enemy = tank(1, 0, 0, Math.PI, { aiKind: "elite" });
+    let best = null;
+    const maze = w.maze;
+    for (let x = 1; x < maze.cols && !best; x += 1) {
+      for (let y = 0; y < maze.rows && !best; y += 1) {
+        const wall = { orientation: 0, x, y };
+        const geom = engine.h(maze, wall);
+        const points = [
+          { x: geom.cx - 36, y: geom.cy },
+          { x: geom.cx + 36, y: geom.cy },
+        ];
+        for (const point of points) {
+          if (
+            point.x < 20 ||
+            point.x > maze.width - 20 ||
+            engine.c(maze, point.x, point.y, 15)
+          ) {
+            continue;
+          }
+          const botTry = { ...bot, x: point.x, y: point.y };
+          const enemyTry = {
+            ...enemy,
+            x: point.x < geom.cx ? point.x + 115 : point.x - 115,
+            y: geom.cy,
+          };
+          if (engine.c(maze, enemyTry.x, enemyTry.y, 15)) continue;
+          w.tanks = [botTry, enemyTry];
+          const value = api.wallValue(w, botTry, wall, "demolition");
+          if (Number.isFinite(value) && value >= 62) {
+            best = { wall, geom, bot: botTry, enemy: enemyTry };
+            break;
+          }
+        }
+      }
+    }
+    check("fixture found a demolition wall", !!best);
+    if (best) {
+      w.tanks = [best.bot, best.enemy];
+      best.bot.angle = Math.atan2(best.geom.cy - best.bot.y, best.geom.cx - best.bot.x);
+      const decision = api.apply(w, best.bot, baseInput());
+      check(
+        "demolition opens a wall between it and the enemy",
+        decision.fire === true,
+        JSON.stringify(decision),
+      );
+      best.bot.angle += Math.PI;
+      const approach = api.apply(
+        w,
+        best.bot,
+        baseInput({ throttle: 0.2, steer: 0, fire: false }),
+      );
+      check(
+        "demolition turns toward a valuable wall when it is facing away",
+        approach.fire === false &&
+          approach.throttle > 0 &&
+          Math.abs(approach.steer) > 0,
+        JSON.stringify(approach),
+      );
+    }
+  }
+
+  {
+    const w = world(7);
+    const maze = w.maze;
+    const wall = { orientation: 0, x: 2, y: 1 };
+    const geom = engine.h(maze, wall);
+    const bot = tank(0, geom.cx + 36, geom.cy, Math.PI, {
+      weapon: "electricArc",
+      utilityQueue: ["electricArc"],
+    });
+    const enemy = tank(1, geom.cx + 30, geom.cy, 0, { aiKind: "elite" });
+    if (engine.c(maze, bot.x, bot.y, 15)) {
+      bot.x = geom.cx - 36;
+      bot.angle = 0;
+      enemy.x = geom.cx - 30;
+    }
+    w.tanks = [bot, enemy];
+    w.electricArcs = [];
+    const value = api.wallValue(w, bot, wall, "electricArc");
+    const decision = api.apply(w, bot, baseInput());
+    check(
+      "electric arc chooses a wall that an enemy is hugging",
+      Number.isFinite(value) && value >= 58 && decision.fire === true,
+      `value=${value}, ${JSON.stringify(decision)}`,
+    );
+  }
+
+  {
+    const w = openWorld();
+    const bot = tank(0, 56, 240, 0, { weapon: "fortify", utilityQueue: ["fortify"] });
+    const enemy = tank(1, 340, 240, Math.PI, { aiKind: "elite" });
+    w.tanks = [bot, enemy];
+    const decision = api.apply(w, bot, baseInput());
+    check(
+      "fortify builds when it separates two tanks",
+      decision.fire === true && decision.throttle < 0,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = world(5);
+    const bot = tank(0, 100, 200, 0, { weapon: "firePool", ammo: 1 });
+    const enemy = tank(1, 300, 200, 0, { aiKind: "elite" });
+    w.tanks = [bot, enemy];
+    const decision = api.apply(w, bot, baseInput({ throttle: 0.2, steer: 0 }));
+    check(
+      "firePool fires through cover along an intercept line",
+      decision.fire === true && Math.abs(decision.steer) < 0.35,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = openWorld();
+    const bot = tank(0, 100, 200, Math.PI / 2, { weapon: "trueDamage", ammo: 1 });
+    const enemy = tank(1, 320, 200, 0, { aiKind: "elite", shield: 4 });
+    const turret = {
+      id: 1,
+      owner: 1,
+      x: 300,
+      y: 120,
+      weapon: "gatling",
+      dead: false,
+    };
+    w.tanks = [bot, enemy];
+    w.turrets = [turret];
+    bot.angle = Math.atan2(turret.y - bot.y, turret.x - bot.x);
+    const decision = api.apply(w, bot, baseInput());
+    check(
+      "trueDamage prioritizes and fires at an enemy turret",
+      decision.fire === true,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = world();
+    const bot = tank(0, 140, 140, 0, {
+      weapon: "puppet",
+      utilityQueue: ["puppet"],
+    });
+    w.turrets = [{ id: 3, owner: 0, x: 155, y: 140, weapon: "gatling", dead: false }];
+    w.tanks = [bot];
+    const decision = api.apply(w, bot, baseInput());
+    check(
+      "puppet immediately upgrades an overlapping friendly turret",
+      decision.fire === true,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = world();
+    const bot = tank(0, 140, 140, 0, {
+      weapon: "shell",
+      utilityQueue: ["freeze"],
+    });
+    w.turrets = [
+      { id: 5, owner: 0, x: 154, y: 140, weapon: "shell", dead: false },
+    ];
+    w.tanks = [bot, tank(1, 380, 380, Math.PI, { aiKind: "elite" })];
+    const decision = api.apply(w, bot, baseInput({ fire: false }));
+    check(
+      "freeze intentionally overlaps a friendly turret to upgrade it",
+      decision.fire === true,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = world();
+    const bot = tank(0, 140, 140, 0, {
+      weapon: "shell",
+      utilityQueue: ["sprint"],
+    });
+    w.turrets = [
+      { id: 6, owner: 0, x: 200, y: 140, weapon: "shell", dead: false },
+    ];
+    w.tanks = [bot, tank(1, 380, 380, Math.PI, { aiKind: "elite" })];
+    const decision = api.apply(w, bot, baseInput({ throttle: 0, steer: 0, fire: true }));
+    check(
+      "sprint approaches a nearby friendly turret before triggering",
+      decision.fire === false && decision.throttle > 0,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = world();
+    const bot = tank(0, 140, 140, 0, {
+      weapon: "shell",
+      utilityQueue: ["smoke"],
+    });
+    w.turrets = [
+      { id: 7, owner: 0, x: 152, y: 140, weapon: "shell", dead: false },
+    ];
+    w.tanks = [bot, tank(1, 215, 140, Math.PI, { aiKind: "elite" })];
+    const input = baseInput();
+    const decision = api.apply(w, bot, input);
+    check(
+      "support skills do not greedily upgrade while an enemy is on top of the tank",
+      decision === input && input.fire === true,
+    );
+  }
+
+  {
+    const w = world();
+    const bot = tank(0, 140, 140, 0, { weapon: "turret", ammo: 2 });
+    w.tanks = [bot, tank(1, 300, 160, Math.PI, { aiKind: "elite" })];
+    let bestHeading = 0;
+    let bestScore = -Infinity;
+    for (let index = 0; index < 24; index += 1) {
+      const heading = (index / 24) * Math.PI * 2;
+      const spot = api.previewTurret(w, bot, heading);
+      const score = api.turretScore(w, bot, spot);
+      if (score > bestScore) {
+        bestScore = score;
+        bestHeading = heading;
+      }
+    }
+    bot.angle = bestHeading;
+    const decision = api.apply(w, bot, baseInput());
+    check(
+      "turret placement searches a better corner and fires there",
+      decision.fire === true,
+      `bestScore=${bestScore}, ${JSON.stringify(decision)}`,
+    );
+  }
+
+  {
+    const plans = {};
+    for (const kind of ["strengthened", "awakened", "alpha"]) {
+      const w = openWorld();
+      w.time = 5;
+      const bot = tank(0, 100, 100, 0, { aiKind: kind, weapon: "shell" });
+      const enemy = tank(1, 380, 380, Math.PI, {
+        aiKind: "elite",
+        shield: 4,
+      });
+      w.tanks = [bot, enemy];
+      w.crates = [
+        { id: 90, x: 130, y: 100, weapon: "shield", taken: false, fall: 0 },
+      ];
+      const decision = api.apply(w, bot, baseInput());
+      plans[kind] = { plan: api.activePlan(bot), decision };
+    }
+    check(
+      "strengthened AI uses first-match rules and takes the favorable crate",
+      plans.strengthened.plan?.mode === "loot" &&
+        plans.strengthened.plan?.method === "rules" &&
+        plans.strengthened.plan?.horizon === 0,
+      JSON.stringify(plans.strengthened.plan),
+    );
+    check(
+      "awakened AI compares scored plans and chooses the nearby shield",
+      plans.awakened.plan?.mode === "loot" &&
+        plans.awakened.plan?.method === "utility" &&
+        plans.awakened.decision.fire === false,
+      JSON.stringify(plans.awakened.plan),
+    );
+    check(
+      "alpha AI adds the projected horizon when choosing the same loot plan",
+      plans.alpha.plan?.mode === "loot" &&
+        plans.alpha.plan?.method === "lookahead" &&
+        plans.alpha.plan?.score > plans.awakened.plan?.score,
+      JSON.stringify(plans.alpha.plan),
+    );
+  }
+
+  {
+    const created = {};
+    for (const kind of ["strengthened", "awakened", "alpha"]) {
+      const w = openWorld();
+      w.time = 5;
+      const bot = tank(0, 100, 100, 0, { aiKind: kind, weapon: "shell" });
+      w.tanks = [bot, tank(1, 380, 380, Math.PI, { aiKind: "elite" })];
+      const first = api.updatePlan(w, bot);
+      w.time = 5.4;
+      const middle = api.updatePlan(w, bot);
+      w.time = 5.7;
+      const late = api.updatePlan(w, bot);
+      created[kind] = {
+        first: first.createdAt,
+        middle: middle.createdAt,
+        late: late.createdAt,
+      };
+    }
+    check(
+      "strengthened AI deliberates roughly every 1.2 seconds",
+      created.strengthened.first === 5 &&
+        created.strengthened.middle === 5 &&
+        created.strengthened.late === 5,
+      JSON.stringify(created.strengthened),
+    );
+    check(
+      "awakened AI deliberates roughly every 0.6 seconds",
+      created.awakened.first === 5 &&
+        created.awakened.middle === 5 &&
+        created.awakened.late === 5.7,
+      JSON.stringify(created.awakened),
+    );
+    check(
+      "alpha AI deliberates roughly every 0.3 seconds",
+      created.alpha.first === 5 &&
+        created.alpha.middle === 5.4 &&
+        created.alpha.late === 5.7,
+      JSON.stringify(created.alpha),
+    );
+  }
+
+  {
+    const makeWorld = (kind) => {
+      const w = openWorld();
+      w.time = 5;
+      const bot = tank(0, 140, 140, 0, {
+        aiKind: kind,
+        weapon: "shell",
+        utilityQueue: ["freeze", "smoke"],
+      });
+      w.turrets = [
+        { id: 8, owner: 0, x: 154, y: 140, weapon: "shell", dead: false },
+      ];
+      w.tanks = [bot, tank(1, 380, 380, Math.PI, { aiKind: "elite" })];
+      return { w, bot };
+    };
+    const awakenedWorld = makeWorld("awakened");
+    const alphaWorld = makeWorld("alpha");
+    const awakened = api.updatePlan(awakenedWorld.w, awakenedWorld.bot);
+    const alpha = api.updatePlan(alphaWorld.w, alphaWorld.bot);
+    check(
+      "awakened AI evaluates only the current upgrade",
+      awakened.mode === "upgradeTurret" &&
+        awakened.sequence.length === 1,
+      JSON.stringify(awakened),
+    );
+    check(
+      "alpha AI projects the queued follow-up upgrade",
+      alpha.mode === "upgradeTurret" &&
+        alpha.sequence.includes("upgrade:smoke") &&
+        alpha.score > awakened.score,
+      JSON.stringify(alpha),
+    );
+  }
+} catch (error) {
+  failed += 1;
+  lines.push(`FAIL  test harness threw: ${error?.stack ?? error}`);
+}
+
+resultNode.textContent = `${lines.join("\n")}\n\n${failed === 0 ? "ALL PASS" : `${failed} FAILED`}`;
+resultNode.className = failed === 0 ? "pass" : "fail";
+document.body.dataset.testStatus = failed === 0 ? "pass" : "fail";
