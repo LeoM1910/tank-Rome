@@ -1,4 +1,4 @@
-import * as engine from "../assets/ai-CTuJcFfW.js?v=13";
+import * as engine from "../assets/ai-CTuJcFfW.js?v=15";
 
 const resultNode = document.querySelector("#result");
 const lines = [];
@@ -101,7 +101,7 @@ function baseInput(overrides = {}) {
 
 try {
   const api = engine.__tankFortAI;
-  check("strategy hook is exported", api?.version === "2026.12.16-ai-strategy-13");
+  check("strategy hook is exported", api?.version === "2026.12.16-ai-strategy-15");
 
   {
     const w = world();
@@ -194,7 +194,7 @@ try {
       check(
         "demolition turns toward a valuable wall when it is facing away",
         approach.fire === false &&
-          approach.throttle > 0 &&
+          approach.throttle >= 0 &&
           Math.abs(approach.steer) > 0,
         JSON.stringify(approach),
       );
@@ -249,7 +249,8 @@ try {
     const decision = api.apply(w, bot, baseInput({ throttle: 0.2, steer: 0 }));
     check(
       "firePool holds its charge until close enough to land the first burn",
-      decision.fire === false && decision.throttle > 0,
+      decision.fire === false &&
+        (decision.throttle > 0 || Math.abs(decision.steer) > 0.2),
       JSON.stringify(decision),
     );
   }
@@ -639,7 +640,7 @@ try {
       plan.mode === "upgradeTurret" &&
         plan.sourceKind === "freeze" &&
         plan.targetTurretId === 31 &&
-        decision.throttle > 0 &&
+        (decision.throttle > 0 || Math.abs(decision.steer) > 0.2) &&
         decision.fire === false,
       `${JSON.stringify(plan)} ${JSON.stringify(decision)}`,
     );
@@ -718,8 +719,234 @@ try {
       !opportunities.some((item) => item.mode === "idle") &&
         plan.mode === "roam" &&
         plan.goal &&
-        move.throttle > 0,
+        (move.throttle > 0 || Math.abs(move.steer) > 0.2) &&
+        move.fire === false,
       `${JSON.stringify(plan)} ${JSON.stringify(move)}`,
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 40, 280, 0, { aiKind: "alpha" });
+    w.tanks = [bot];
+    w.turretRangeGrowthRate = 3;
+    w.turrets = [
+      { id: 71, owner: 1, x: 240, y: 280, weapon: "gatling", spawnedAt: 5, dead: false },
+    ];
+    const route = api.planRoute(w, bot, { x: 440, y: 280 }, "roam");
+    const passesTurret = route.some((cell) => {
+      const point = center(w.maze, cell % w.maze.cols, Math.floor(cell / w.maze.cols));
+      return Math.hypot(point.x - 240, point.y - 280) < 136;
+    });
+    check(
+      "weighted route search takes a longer detour around hostile turret coverage",
+      route.length > 6 && route[0] === 18 && route[route.length - 1] === 23 && !passesTurret,
+      JSON.stringify(route),
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 207, 200, 0, { aiKind: "alpha" });
+    w.tanks = [bot];
+    for (let row = 1; row <= 3; row += 1) w.maze.vWalls[3 * w.maze.rows + row] = 1;
+    w.maze.boxes = Float32Array.from([233, 80, 14, 240]);
+    const decision = api.moveAlongPath(
+      w,
+      bot,
+      baseInput({ throttle: 0.8, steer: 0, fire: true }),
+      { x: 440, y: 200 },
+      "roam",
+      "wall-probe",
+    );
+    check(
+      "route follower never applies forward throttle while the nose is against a wall",
+      decision &&
+        decision.throttle <= 0 &&
+        decision.fire === false &&
+        Math.abs(decision.steer) > 0.2,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 1;
+    const bot = tank(0, 40, 40, 0, { aiKind: "alpha" });
+    w.tanks = [bot];
+    const objective = { x: 440, y: 40 };
+    const first = api.moveAlongPath(
+      w,
+      bot,
+      baseInput({ throttle: 0, steer: 0, fire: true }),
+      objective,
+      "roam",
+      "progress-probe",
+    );
+    w.time = 1.3;
+    const second = api.moveAlongPath(
+      w,
+      bot,
+      baseInput({ throttle: 0, steer: 0, fire: true }),
+      objective,
+      "roam",
+      "progress-probe",
+    );
+    check(
+      "no forward displacement while driving triggers reverse recovery",
+      first.throttle > 0 && second.throttle < 0 && second.fire === false,
+      `${JSON.stringify(first)} ${JSON.stringify(second)}`,
+    );
+  }
+
+  {
+    const w = world(19);
+    w.time = 5;
+    const bot = tank(0, 100, 100, 0, {
+      weapon: "demolition",
+      utilityQueue: ["demolition"],
+    });
+    w.tanks = [bot];
+    let tested = null;
+    for (let x = 1; x < w.maze.cols && !tested; x += 1) {
+      for (let y = 0; y < w.maze.rows && !tested; y += 1) {
+        const wall = { orientation: 0, x, y };
+        const stances = api.wallStances(w, bot, wall, "demolition");
+        if (stances.length) tested = { wall, stances };
+      }
+    }
+    const geom = tested ? engine.h(w.maze, tested.wall) : null;
+    check(
+      "wall-edit goals use game-validated perpendicular neighbor cells",
+      !!tested &&
+        tested.stances.every((stance) => {
+          const preview = {
+            ...bot,
+            x: stance.point.x,
+            y: stance.point.y,
+            angle: stance.angle,
+          };
+          const resolved = engine.F(w, preview, "demolition");
+          return (
+            Math.abs(stance.point.x - geom.cx) === 40 &&
+            Math.abs(stance.point.y - geom.cy) === 0 &&
+            resolved.valid &&
+            resolved.wall.x === tested.wall.x &&
+            resolved.wall.y === tested.wall.y &&
+            resolved.wall.orientation === tested.wall.orientation
+          );
+        }),
+      JSON.stringify(tested),
+    );
+  }
+
+  {
+    const w = world(19);
+    w.time = 5;
+    const bot = tank(0, 100, 100, 0, {
+      weapon: "fortify",
+      utilityQueue: ["fortify"],
+    });
+    w.tanks = [bot];
+    let fortifyStance = null;
+    for (let x = 1; x < w.maze.cols && !fortifyStance; x += 1) {
+      for (let y = 0; y < w.maze.rows && !fortifyStance; y += 1) {
+        const wall = { orientation: 0, x, y };
+        if (w.maze.vWalls[x * w.maze.rows + y] !== 0) continue;
+        const preview = {
+          ...bot,
+          x: (x - 1) * w.maze.cell + w.maze.cell / 2,
+          y: y * w.maze.cell + w.maze.cell / 2,
+          angle: 0,
+        };
+        if (engine.c(w.maze, preview.x, preview.y, 15)) continue;
+        const stances = api.wallStances(w, bot, wall, "fortify");
+        if (stances.length) fortifyStance = stances[0];
+      }
+    }
+    check(
+      "fortify plans an empty wall only from a cell where clicking builds that wall",
+      !!fortifyStance,
+      JSON.stringify(fortifyStance),
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 100, 100, 0, {
+      aiKind: "alpha",
+      weapon: "shell",
+    });
+    w.tanks = [bot, tank(1, 430, 430, Math.PI, { aiKind: "elite" })];
+    w.crates = [
+      { id: 91, x: 132, y: 100, weapon: "shield", taken: false, fall: 0 },
+      { id: 92, x: 140, y: 118, weapon: "gatling", taken: false, fall: 0 },
+    ];
+    const stale = api.updatePlan(w, bot);
+    bot.weapon = "turret";
+    bot.ammo = 2;
+    w.crates.push(
+      { id: 93, x: 400, y: 440, weapon: "firePool", taken: false, fall: 0 },
+    );
+    w.time = 5.1;
+    const reserved = api.updatePlan(w, bot);
+    const opportunities = api.collectOpportunities(w, bot);
+    check(
+      "unspent turret cancels a stale loot plan and reserves development for deployment",
+      stale.mode === "loot" &&
+        (reserved.mode === "carry" || reserved.mode === "turret") &&
+        reserved.primaryTask === "develop" &&
+        reserved.confidence.develop === 1 &&
+        opportunities
+          .filter((item) => item.mode === "loot")
+          .every((item) => item.reason === "crate-shield" && item.preservesTurret),
+      `stale=${JSON.stringify(stale)} reserved=${JSON.stringify(reserved)}`,
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 40, 280, 0, {
+      aiKind: "alpha",
+      weapon: "turret",
+      ammo: 2,
+    });
+    w.tanks = [bot];
+    w.crates = [
+      { id: 94, x: 200, y: 280, weapon: "gatling", taken: false, fall: 0 },
+    ];
+    const route = api.planRoute(w, bot, { x: 440, y: 280 }, "carry");
+    check(
+      "turret-carry route detours around weapon crates that would overwrite it",
+      route.length > 0 &&
+        route.includes(18) &&
+        route.includes(23) &&
+        !route.includes(20),
+      JSON.stringify(route),
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 40, 280, 0, {
+      aiKind: "alpha",
+      weapon: "turret",
+      ammo: 2,
+    });
+    w.tanks = [bot];
+    w.crates = [
+      { id: 95, x: 200, y: 280, weapon: "shield", taken: false, fall: 0 },
+    ];
+    const route = api.planRoute(w, bot, { x: 440, y: 280 }, "carry");
+    check(
+      "turret-carry route may pass through shields because they do not replace the turret",
+      route.includes(18) && route.includes(20) && route.includes(23),
+      JSON.stringify(route),
     );
   }
 } catch (error) {
