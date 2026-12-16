@@ -20,6 +20,7 @@ const __tfaiMarked = new WeakSet();
 const __tfaiPlans = new WeakMap();
 const __tfaiHazardState = new WeakMap();
 const __tfaiSiegeState = new WeakMap();
+const __tfaiMoveState = new WeakMap();
 const __tfaiVeteran = new Set(["strengthened", "awakened", "alpha"]);
 const __tfaiUtilitySet = new Set([
   "demolition",
@@ -144,6 +145,16 @@ const __tfaiCombatTurretActions = new Set([
 
 function __tfaiClamp(value, low, high) {
   return Math.max(low, Math.min(high, value));
+}
+
+function __tfaiHoldingTurret(t) {
+  return t.weapon === "turret" && (t.ammo ?? 0) > 0;
+}
+
+function __tfaiCratePreservesTurret(weapon) {
+  // 游戏拾取规则：护盾直接加层；实用武器进入独立队列；只有主武器箱会覆盖
+  // tank.weapon。因此携带炮台时只有“会覆盖主武器”的箱子是禁区。
+  return weapon === "shield" || ve(weapon);
 }
 
 function __tfaiAngleDelta(a, b) {
@@ -477,6 +488,90 @@ function __tfaiPointWallDistance(x, y, geom) {
   return Math.hypot(dx, dy);
 }
 
+/*
+ * 墙体编辑类技能只认“垂直于墙面、紧邻墙段的合法施工格”，并且射线第一堵墙
+ * 必须正好是目标。单纯朝墙心开车会在斜角或隔壁格被墙挡住，点击解析到另一段
+ * 墙，于是一直空点。这里枚举墙两侧的邻格并用游戏自己的 Sa() 逐格验证：
+ * 站在该格中心、正对墙段时，实际点击结果必须 valid 且 wall 完全一致。
+ */
+function __tfaiWallStances(e, t, wall, action) {
+  if (!wall || !Qn(e.maze, wall)) return [];
+  const geom = __tfaiWallGeometry(e, wall);
+  const cells = [];
+  if (wall.orientation === 0) {
+    cells.push(
+      { col: wall.x - 1, row: wall.y, side: -1 },
+      { col: wall.x, row: wall.y, side: 1 },
+    );
+  } else {
+    cells.push(
+      { col: wall.x, row: wall.y - 1, side: -1 },
+      { col: wall.x, row: wall.y, side: 1 },
+    );
+  }
+  const stances = [];
+  for (const cell of cells) {
+    if (
+      cell.col < 0 ||
+      cell.row < 0 ||
+      cell.col >= e.maze.cols ||
+      cell.row >= e.maze.rows
+    ) {
+      continue;
+    }
+    const point = mt(e.maze, cell.col, cell.row);
+    if (B(e.maze, point.x, point.y, tt(t) + 1)) continue;
+    const angle = Math.atan2(geom.cy - point.y, geom.cx - point.x);
+    const preview = { ...t, x: point.x, y: point.y, angle };
+    const resolved = Sa(e, preview, action);
+    if (!resolved.valid || !resolved.wall || !__tfaiSameWall(resolved.wall, wall)) {
+      continue;
+    }
+    stances.push({
+      point,
+      cell: En(e, point.x, point.y),
+      angle,
+      side: cell.side,
+    });
+  }
+  return stances;
+}
+
+function __tfaiBestWallStance(e, t, wall, action) {
+  const stances = __tfaiWallStances(e, t, wall, action);
+  if (!stances.length) return null;
+  const hazards = __tfaiCollectHazards(e, t);
+  const hostileTurrets = __tfaiHostileTurrets(e, t).map((turret) => ({
+    turret,
+    range: __tfaiTurretRange(e, turret),
+  }));
+  let best = null;
+  let bestScore = -Infinity;
+  for (const stance of stances) {
+    const travel = Math.hypot(stance.point.x - t.x, stance.point.y - t.y);
+    let risk = 0;
+    if (__tfaiHazardsPresent(hazards)) {
+      risk += Math.min(80, __tfaiHazardRiskAt(e, t, hazards, stance.point.x, stance.point.y, 0) * 0.09);
+    }
+    for (const { turret, range } of hostileTurrets) {
+      const distance = Math.hypot(stance.point.x - turret.x, stance.point.y - turret.y);
+      if (distance < range + 16) risk += 40 + (range + 16 - distance) * 0.2;
+    }
+    for (const enemy of __tfaiHostiles(e, t)) {
+      const distance = Math.hypot(stance.point.x - enemy.x, stance.point.y - enemy.y);
+      if (distance < tt(enemy) + U + 6) risk += 180;
+      else if (distance < 115) risk += (115 - distance) * 0.5;
+    }
+    const facing = Math.abs(__tfaiAngleDelta(stance.angle, t.angle));
+    const score = -travel * 0.2 - facing * 2.2 - risk;
+    if (score > bestScore) {
+      bestScore = score;
+      best = { ...stance, travel, facing, risk, score };
+    }
+  }
+  return best;
+}
+
 function __tfaiSegmentHitsWall(x1, y1, x2, y2, geom, pad = 3) {
   const dx = x2 - x1;
   const dy = y2 - y1;
@@ -533,6 +628,28 @@ function __tfaiDriveToWall(e, t, base, wall, action, reason) {
   return __tfaiDone(e, t, action, action, reason, base, {
     throttle,
     steer,
+    fire: false,
+  });
+}
+
+function __tfaiApproachWallStance(e, t, base, wall, stance, action, reason) {
+  if (!wall || !stance) return null;
+  const distance = Math.hypot(stance.point.x - t.x, stance.point.y - t.y);
+  if (distance > 10) {
+    return __tfaiMoveAlongPath(
+      e,
+      t,
+      base,
+      stance.point,
+      action,
+      reason,
+    );
+  }
+  const geom = __tfaiWallGeometry(e, wall);
+  const desired = Math.atan2(geom.cy - t.y, geom.cx - t.x);
+  return __tfaiDone(e, t, action, "align-wall", "face-target-wall-perpendicularly", base, {
+    throttle: 0,
+    steer: __tfaiSteer(t, desired),
     fire: false,
   });
 }
@@ -663,21 +780,22 @@ function __tfaiBestWallMove(e, t, action, maxDistance) {
   for (const wall of Xr(e.maze)) {
     const value = __tfaiWallValue(e, t, wall, action);
     if (!Number.isFinite(value) || value < threshold) continue;
-    const geom = __tfaiWallGeometry(e, wall);
-    const point = __tfaiApproachPoint(e, t, geom);
-    if (!point) continue;
-    const distance = Math.hypot(point.x - t.x, point.y - t.y);
-    if (distance > maxDistance) continue;
-    const facing = Math.abs(
-      __tfaiAngleDelta(
-        Math.atan2(geom.cy - t.y, geom.cx - t.x),
-        t.angle,
-      ),
-    );
-    const score = value - distance * 0.2 - facing * 4;
+    const stance = __tfaiBestWallStance(e, t, wall, action);
+    if (!stance || stance.travel > maxDistance) continue;
+    const score =
+      value * 0.72 +
+      stance.score -
+      stance.travel * 0.15 -
+      stance.risk;
     if (score > bestScore) {
       bestScore = score;
-      best = wall;
+      best = {
+        wall,
+        stance,
+        value,
+        distance: stance.travel,
+        score,
+      };
     }
   }
   return best;
@@ -745,20 +863,278 @@ function __tfaiPreferredTurretRole(e, t, explicit = null) {
     : "combat";
 }
 
+function __tfaiClearance(e, t, angle, limit = 52) {
+  const radius = tt(t);
+  for (let distance = 8; distance <= limit; distance += 5) {
+    const x = t.x + Math.cos(angle) * distance;
+    const y = t.y + Math.sin(angle) * distance;
+    if (x <= radius || y <= radius || x >= e.maze.width - radius || y >= e.maze.height - radius) {
+      return distance - 5;
+    }
+    if (B(e.maze, x, y, radius + 0.75)) return distance - 5;
+  }
+  return limit;
+}
+
+function __tfaiRouteContext(e, t) {
+  return {
+    enemies: __tfaiHostiles(e, t),
+    hostileTurrets: __tfaiHostileTurrets(e, t).map((turret) => ({
+      turret,
+      range: __tfaiTurretRange(e, turret),
+    })),
+    ownTurrets: __tfaiOwnTurrets(e, t).map((turret) => ({
+      turret,
+      range: __tfaiTurretRange(e, turret),
+    })),
+    hazards: __tfaiCollectHazards(e, t),
+  };
+}
+
+function __tfaiRouteCellRisk(e, t, cell, kind, context) {
+  const point = mt(
+    e.maze,
+    cell % e.maze.cols,
+    Math.floor(cell / e.maze.cols),
+  );
+  let risk = 0;
+  for (const enemy of context.enemies) {
+    const distance = Math.hypot(point.x - enemy.x, point.y - enemy.y);
+    if (distance >= 250) continue;
+    const proximity = 1 - distance / 250;
+    // 追近对手以交火/投火池是主动目标；其他赶路才应绕开对手的拦截范围。
+    const weight = kind === "firePool" ? 0.12 : 1;
+    risk += proximity * proximity * 13 * weight;
+    if (
+      weight > 0.5 &&
+      distance < 210 &&
+      pt(e.maze, point.x, point.y, enemy.x, enemy.y)
+    ) {
+      risk += proximity * 4;
+    }
+  }
+  for (const { turret, range } of context.hostileTurrets) {
+    const distance = Math.hypot(point.x - turret.x, point.y - turret.y);
+    if (distance < range + 18) {
+      risk += 12 + ((range + 18 - distance) / Math.max(1, range)) * 18;
+    }
+  }
+  if (__tfaiHazardsPresent(context.hazards)) {
+    risk += Math.min(
+      42,
+      __tfaiHazardRiskAt(e, t, context.hazards, point.x, point.y, 0) * 0.055,
+    );
+  }
+  if (__tfaiHoldingTurret(t)) {
+    for (const crate of e.crates) {
+      if (
+        crate.taken ||
+        crate.fall > 0 ||
+        crate.weapon === "turret" ||
+        __tfaiCratePreservesTurret(crate.weapon)
+      ) {
+        continue;
+      }
+      if (Math.hypot(point.x - crate.x, point.y - crate.y) <= tt(t) + yn + 22) {
+        // 自动接触拾取会直接覆盖主武器炮台；携带期间把其他箱子当作必须绕开的禁区。
+        risk += 240;
+      }
+    }
+  }
+  let protectedByOwnZone = false;
+  for (const { turret, range } of context.ownTurrets) {
+    if (Math.hypot(point.x - turret.x, point.y - turret.y) <= range * 0.92) {
+      protectedByOwnZone = true;
+      break;
+    }
+  }
+  return { risk, protectedByOwnZone };
+}
+
+function __tfaiPlanRoute(e, t, objective, kind) {
+  const start = En(e, t.x, t.y);
+  const goal = En(e, objective.x, objective.y);
+  if (start === goal) return [start];
+  const count = e.maze.cols * e.maze.rows;
+  if (start < 0 || goal < 0 || start >= count || goal >= count) return [];
+  const context = __tfaiRouteContext(e, t);
+  const costs = new Float64Array(count);
+  costs.fill(Infinity);
+  costs[start] = 0;
+  const previous = new Int32Array(count);
+  previous.fill(-1);
+  const visited = new Uint8Array(count);
+  for (let iteration = 0; iteration < count; iteration += 1) {
+    let current = -1;
+    let best = Infinity;
+    for (let cell = 0; cell < count; cell += 1) {
+      if (!visited[cell] && costs[cell] < best) {
+        best = costs[cell];
+        current = cell;
+      }
+    }
+    if (current < 0) break;
+    if (current === goal) break;
+    visited[current] = 1;
+    for (const neighbor of Oi(e, current)) {
+      if (neighbor < 0 || neighbor >= count || visited[neighbor]) continue;
+      const currentColumn = current % e.maze.cols;
+      const neighborColumn = neighbor % e.maze.cols;
+      // 边界墙缺失的测试场地也不能从最左格穿到上一行最右格。
+      if (
+        (neighbor === current - 1 && currentColumn === 0) ||
+        (neighbor === current + 1 && neighborColumn === 0)
+      ) {
+        continue;
+      }
+      const evaluation = __tfaiRouteCellRisk(e, t, neighbor, kind, context);
+      // 基础步长为 1；危险、敌炮台覆盖和未交出的火池会增加这条路线的代价。
+      // 己方控制区只提供小幅优惠，不能为了绕远路永远不离开基地。
+      const step =
+        1 +
+        evaluation.risk -
+        (evaluation.protectedByOwnZone ? 0.08 : 0);
+      const candidate = best + Math.max(0.35, step);
+      if (candidate < costs[neighbor]) {
+        costs[neighbor] = candidate;
+        previous[neighbor] = current;
+      }
+    }
+  }
+  if (previous[goal] < 0 && goal !== start) return [];
+  const route = [];
+  for (let cell = goal; cell >= 0; cell = previous[cell]) {
+    route.push(cell);
+    if (cell === start) break;
+  }
+  route.reverse();
+  return route[0] === start ? route : [];
+}
+
 function __tfaiMoveAlongPath(e, t, base, objective, kind, reason) {
   if (!objective || He(e, t)) return null;
+  const now = e.time;
+  const state = __tfaiMoveState.get(t) ?? {
+    key: "",
+    route: [],
+    replanAt: -1,
+    reverseUntil: -1,
+    nextEscapeAt: -1,
+    driveSince: -1,
+    driveX: t.x,
+    driveY: t.y,
+    nextProgressAt: -1,
+  };
+  __tfaiMoveState.set(t, state);
+  const goalKey = `${kind}:${Math.round(objective.x / 18)}:${Math.round(objective.y / 18)}`;
+  if (state.key !== goalKey) {
+    state.key = goalKey;
+    state.route = [];
+    state.replanAt = -1;
+    state.reverseUntil = -1;
+    state.nextEscapeAt = -1;
+    state.driveSince = -1;
+    state.nextProgressAt = -1;
+  }
+  const currentCell = En(e, t.x, t.y);
+  if (
+    state.replanAt <= now ||
+    !state.route.includes(currentCell)
+  ) {
+    state.route = __tfaiPlanRoute(e, t, objective, kind);
+    state.replanAt = now + 0.3;
+  }
   let goal = { x: objective.x, y: objective.y };
-  if (!pt(e.maze, t.x, t.y, objective.x, objective.y)) {
-    const path = Zo(e, En(e, t.x, t.y), En(e, objective.x, objective.y));
-    if (path.length > 1) {
-      const next = path[1];
-      goal = mt(e.maze, next % e.maze.cols, Math.floor(next / e.maze.cols));
-    }
+  if (state.route.length > 1) {
+    const index = state.route.indexOf(currentCell);
+    const nextCell = state.route[Math.min(state.route.length - 1, Math.max(1, index + 1))];
+    goal = mt(
+      e.maze,
+      nextCell % e.maze.cols,
+      Math.floor(nextCell / e.maze.cols),
+    );
+  } else if (state.route.length === 0 && !pt(e.maze, t.x, t.y, objective.x, objective.y)) {
+    return null;
   }
   const desired = Math.atan2(goal.y - t.y, goal.x - t.x);
   const delta = __tfaiAngleDelta(desired, t.angle);
+
+  const front = __tfaiClearance(e, t, t.angle, 54);
+  const rear = __tfaiClearance(e, t, t.angle + Math.PI, 42);
+  const startRecovery = () => {
+    state.nextEscapeAt = now + 0.9;
+    state.replanAt = -1;
+    state.driveSince = -1;
+    state.nextProgressAt = -1;
+    if (rear >= 16) {
+      state.reverseUntil = now + 0.3;
+      return __tfaiDone(e, t, kind, "unstick", "reverse-away-from-wall", base, {
+        throttle: -0.9,
+        steer: 0,
+        fire: false,
+      });
+    }
+    const left = __tfaiClearance(e, t, t.angle - 1.05, 48);
+    const right = __tfaiClearance(e, t, t.angle + 1.05, 48);
+    const side = left >= right ? -1 : 1;
+    return __tfaiDone(e, t, kind, "unstick", "turn-in-place-clear-of-wall", base, {
+      throttle: 0,
+      steer: side,
+      fire: false,
+    });
+  };
+
+  if (now < state.reverseUntil) {
+    return __tfaiDone(e, t, kind, "unstick", "reverse-away-from-wall", base, {
+      throttle: -0.9,
+      steer: 0,
+      fire: false,
+    });
+  }
+
+  // 大角度差时先在原地转向。带油门硬转会让车头斜着顶住墙角，越转越卡。
+  if (Math.abs(delta) > 0.38) {
+    state.driveSince = -1;
+    state.nextProgressAt = -1;
+    return __tfaiDone(e, t, kind, "turn", "rotate-before-advance", base, {
+      throttle: 0,
+      steer: __tfaiSteer(t, desired),
+      fire: false,
+    });
+  }
+
+  // 路径给的是格子中心，但车体有半径；出口稍窄或车头偏斜时仍可能被墙卡住。
+  // 前向探针失败时绝不继续给正油门。
+  if (front < 17) {
+    if (now >= state.nextEscapeAt) return startRecovery();
+    const left = __tfaiClearance(e, t, t.angle - 1.05, 48);
+    const right = __tfaiClearance(e, t, t.angle + 1.05, 48);
+    return __tfaiDone(e, t, kind, "turn", "wait-for-clear-front", base, {
+      throttle: 0,
+      steer: left >= right ? -1 : 1,
+      fire: false,
+    });
+  }
+
+  if (state.driveSince < 0) {
+    state.driveSince = now;
+    state.driveX = t.x;
+    state.driveY = t.y;
+    state.nextProgressAt = now + 0.28;
+  } else if (now >= state.nextProgressAt) {
+    const moved = Math.hypot(t.x - state.driveX, t.y - state.driveY);
+    if (moved < 1.5 && now >= state.nextEscapeAt) {
+      return startRecovery();
+    }
+    if (moved >= 1.5) {
+      state.driveX = t.x;
+      state.driveY = t.y;
+    }
+    state.nextProgressAt = now + 0.24;
+  }
+
   return __tfaiDone(e, t, kind, "move", reason, base, {
-    throttle: Math.abs(delta) < 0.95 ? 0.95 : 0.2,
+    throttle: Math.abs(delta) < 0.16 ? 0.95 : 0.42,
     steer: __tfaiSteer(t, desired),
     fire: false,
   });
@@ -912,8 +1288,15 @@ function __tfaiSiegeUtility(e, t, base, action) {
   if (actual.valid && actual.wall) {
     const value = __tfaiWallValue(e, t, actual.wall, action);
     const threshold = action === "electricArc" ? 58 : 62;
-    if (plan.mode === action && __tfaiReady(t) && value >= threshold) {
+    if (
+      plan.mode === action &&
+      __tfaiReady(t) &&
+      value >= threshold &&
+      (!plan.wall || __tfaiSameWall(actual.wall, plan.wall))
+    ) {
       return __tfaiDone(e, t, action, "cast", "valuable-wall", base, {
+        throttle: 0,
+        steer: 0,
         fire: true,
       });
     }
@@ -925,12 +1308,35 @@ function __tfaiSiegeUtility(e, t, base, action) {
     });
   }
 
-  const wall = plan.mode === action
-    ? plan.wall ?? __tfaiBestWallMove(e, t, action, __tfaiProfile(t).wallReach)
+  let wall = plan.mode === action ? plan.wall : null;
+  let stance = plan.mode === action && plan.approach
+    ? { point: plan.approach, angle: 0 }
     : null;
-  if (wall) return __tfaiDriveToWall(e, t, base, wall, action, "approach-wall");
+  if (plan.mode === action && (!wall || !stance)) {
+    const choice = wall
+      ? { wall, stance: __tfaiBestWallStance(e, t, wall, action) }
+      : __tfaiBestWallMove(e, t, action, __tfaiProfile(t).wallReach);
+    if (choice) {
+      wall = choice.wall;
+      stance = choice.stance ?? stance;
+    }
+  }
+  if (wall && stance) {
+    const move = __tfaiApproachWallStance(
+      e,
+      t,
+      base,
+      wall,
+      stance,
+      action,
+      "move-to-valid-wall-action-cell",
+    );
+    if (move) return move;
+  }
 
   return __tfaiDone(e, t, action, "hold", "no-valuable-wall", base, {
+    throttle: 0,
+    steer: 0,
     fire: false,
   });
 }
@@ -1005,17 +1411,16 @@ function __tfaiFortify(e, t, base) {
       });
     }
     if (!He(e, t) && plan.approach) {
-      const geom = __tfaiWallGeometry(e, plan.wall);
-      const approachDistance = Math.hypot(
-        plan.approach.x - t.x,
-        plan.approach.y - t.y,
+      const move = __tfaiApproachWallStance(
+        e,
+        t,
+        base,
+        plan.wall,
+        { point: plan.approach },
+        "fortify",
+        "move-to-valid-fortify-cell",
       );
-      const desired = Math.atan2(geom.cy - t.y, geom.cx - t.x);
-      return __tfaiDone(e, t, "fortify", "seek-slot", plan.reason, base, {
-        throttle: approachDistance > 8 ? 0.82 : 0.18,
-        steer: __tfaiSteer(t, desired),
-        fire: false,
-      });
+      if (move) return move;
     }
   }
   if (actual.valid && actual.wall) {
@@ -1063,13 +1468,15 @@ function __tfaiPuppet(e, t, base) {
     }
     if (!He(e, t) && upgrade.distance <= profile.upgradeReach) {
       const turret = upgrade.turret;
-      const desired = Math.atan2(turret.y - t.y, turret.x - t.x);
-      const delta = __tfaiAngleDelta(desired, t.angle);
-      return __tfaiDone(e, t, "puppet", "upgrade", "approach-turret", base, {
-        throttle: Math.abs(delta) < 0.95 ? 1 : 0.22,
-        steer: __tfaiSteer(t, desired),
-        fire: false,
-      });
+      const approach = __tfaiMoveAlongPath(
+        e,
+        t,
+        base,
+        turret,
+        "puppet",
+        "approach-turret-for-upgrade",
+      );
+      if (approach) return approach;
     }
   }
   if ((plan.mode === "puppet" || carryFallback) && __tfaiReady(t)) {
@@ -1113,25 +1520,17 @@ function __tfaiSupportUpgrade(e, t, base, action) {
   }
   if (
     unsafe ||
-    distance > 165 ||
-    !pt(e.maze, t.x, t.y, turret.x, turret.y)
+    distance > 165
   ) {
     return null;
   }
-  const desired = Math.atan2(turret.y - t.y, turret.x - t.x);
-  const delta = __tfaiAngleDelta(desired, t.angle);
-  return __tfaiDone(
+  return __tfaiMoveAlongPath(
     e,
     t,
-    action,
-    "upgrade",
-    "approach-turret",
     base,
-    {
-      throttle: Math.abs(delta) < 0.95 ? 0.9 : 0.2,
-      steer: __tfaiSteer(t, desired),
-      fire: false,
-    },
+    turret,
+    action,
+    "approach-turret-for-upgrade",
   );
 }
 
@@ -1428,15 +1827,7 @@ function __tfaiTurret(e, t, base) {
     plan.carriedKind === "turret" &&
     (He(e, t) ||
       base.fire ||
-      e.time - plan.createdAt >= 2.6 ||
-      e.crates.some(
-        (crate) =>
-          !crate.taken &&
-          crate.fall <= 0 &&
-          crate.weapon !== "turret" &&
-          (__tfaiCratePriority[crate.weapon] ?? 0) >= 20 &&
-          Math.hypot(crate.x - t.x, crate.y - t.y) < 175,
-      ));
+      e.time - plan.createdAt >= 8);
   if (!plan || (plan.mode !== "turret" && !carryFallback)) {
     return __tfaiDone(e, t, "turret", "hold", "plan-defers-item", base, {
       fire: false,
@@ -1446,7 +1837,6 @@ function __tfaiTurret(e, t, base) {
   const role = plan.turretRole ?? null;
   const arrivingBaseTurret = new Set([
     "arrive-base-turret",
-    "release-before-replacement",
     "carry-deadline-drop",
     "fallback-secondary-site",
   ]).has(plan.reason);
@@ -2216,6 +2606,12 @@ function __tfaiDeployPrimaryGoal(e, t, kind) {
           (tank) =>
             tank.alive &&
             Math.hypot(tank.x - point.x, tank.y - point.y) < tt(tank) + lt + 7,
+        ) ||
+        e.crates.some(
+          (crate) =>
+            !crate.taken &&
+            crate.fall <= 0 &&
+            Math.hypot(crate.x - point.x, crate.y - point.y) < lt + yn + 12,
         );
       if (occupied) continue;
       const travel = Math.hypot(point.x - t.x, point.y - t.y);
@@ -2288,9 +2684,11 @@ function __tfaiContainmentTarget(e, t, maxDistance) {
       else if (nrow === row - 1) wall = { orientation: 1, x: col, y: row };
       else continue;
       if (!Qn(e.maze, wall) || Pe(e.maze, wall)) continue;
-      const approach = mt(e.maze, ncol, nrow);
-      const distance = Math.hypot(approach.x - t.x, approach.y - t.y);
-      if (distance > maxDistance || B(e.maze, approach.x, approach.y, U + 2)) continue;
+      const stance = __tfaiBestWallStance(e, t, wall, "fortify");
+      if (!stance) continue;
+      const approach = stance.point;
+      const distance = stance.travel;
+      if (distance > maxDistance) continue;
       const value =
         (exits.length === 1 ? 138 : 94) +
         (enemy.shield <= 0 ? 12 : 0) -
@@ -2312,16 +2710,21 @@ function __tfaiContainmentTarget(e, t, maxDistance) {
 }
 
 function __tfaiLootOpportunity(e, t) {
+  const holdingTurret = __tfaiHoldingTurret(t);
   const gameState = __tfaiAssessGameState(e, t);
   let best = null;
   let bestScore = -Infinity;
   for (const crate of e.crates) {
     if (crate.taken || crate.fall > 0) continue;
     if (crate.weapon === "shield" && t.shield >= 5) continue;
+    const preservesTurret =
+      holdingTurret && __tfaiCratePreservesTurret(crate.weapon);
+    if (holdingTurret && !preservesTurret) continue;
     const currentWeight = Ja[t.weapon] ?? 0;
     const crateWeight = Ja[crate.weapon] ?? 2;
     const strategicValue = __tfaiCratePriority[crate.weapon] ?? 12;
     if (
+      !preservesTurret &&
       crate.weapon !== "shield" &&
       crateWeight < currentWeight &&
       t.utilityQueue.length === 0
@@ -2378,6 +2781,10 @@ function __tfaiLootOpportunity(e, t) {
     if (advantage < -34) score -= 18;
     if (tooSlow) score -= 30;
     if (contest) score += t.shield > 0 ? 8 : 3;
+    if (holdingTurret) {
+      // 允许顺路拿护盾/即时技能，但评分封顶，低于必须先兑现的炮台部署计划。
+      score = Math.min(score, 86);
+    }
     const favorable =
       (crate.weapon === "shield" || crateWeight >= currentWeight || t.weapon === "shell") &&
       !tooSlow &&
@@ -2403,6 +2810,7 @@ function __tfaiLootOpportunity(e, t) {
         racerSlot: racer?.slot ?? -1,
         crateValue: strategicValue,
         decision,
+        preservesTurret,
       };
     }
   }
@@ -2542,19 +2950,15 @@ function __tfaiCollectOpportunities(e, t) {
       }
     }
     if (!wallCandidate && profile.wallReach > 0) {
-      const wall = __tfaiBestWallMove(e, t, resource, profile.wallReach);
-      if (wall) {
-        const geom = __tfaiWallGeometry(e, wall);
-        const point = __tfaiApproachPoint(e, t, geom);
-        const value = __tfaiWallValue(e, t, wall, resource);
-        if (point && Number.isFinite(value)) {
-          wallCandidate = {
-            wall,
-            value,
-            distance: Math.hypot(point.x - t.x, point.y - t.y),
-            direct: false,
-          };
-        }
+      const choice = __tfaiBestWallMove(e, t, resource, profile.wallReach);
+      if (choice && choice.stance) {
+        wallCandidate = {
+          wall: choice.wall,
+          approach: choice.stance.point,
+          value: choice.value,
+          distance: choice.distance,
+          direct: false,
+        };
       }
     }
     if (wallCandidate) {
@@ -2570,6 +2974,7 @@ function __tfaiCollectOpportunities(e, t) {
         priority: wallCandidate.direct ? 88 : 82,
         reason: wallCandidate.direct ? "wall-already-open" : "seek-valuable-wall",
         wall: wallCandidate.wall,
+        approach: wallCandidate.approach,
         sourceKind: resource,
         targetSlot: -1,
         distance: wallCandidate.distance,
@@ -2674,32 +3079,29 @@ function __tfaiCollectOpportunities(e, t) {
       carryPlan?.mode === "carry" && carryPlan.carriedKind === "turret"
         ? e.time - carryPlan.createdAt
         : 0;
-    const replacementNear = e.crates.some(
-      (crate) =>
-        !crate.taken &&
-        crate.fall <= 0 &&
-        crate.weapon !== "turret" &&
-        (__tfaiCratePriority[crate.weapon] ?? 0) >= 20 &&
-        Math.hypot(crate.x - t.x, crate.y - t.y) < 175,
-    );
     const forcedDrop =
       current &&
-      (carryAge >= 2.6 || replacementNear || danger || nearestDistance < 170);
+      (carryAge >= 8 ||
+        !primaryGoal ||
+        danger ||
+        nearestDistance < 170);
     const needsTravel =
       primaryGoal &&
-      Math.hypot(primaryGoal.x - t.x, primaryGoal.y - t.y) > 42 &&
+      Math.hypot(primaryGoal.x - t.x, primaryGoal.y - t.y) > 30 &&
       !danger &&
-      nearestDistance > 160;
+      nearestDistance > 145;
     if (forcedDrop) {
       opportunities.push({
         mode: "turret",
-        score: 100,
-        priority: 98,
-        reason: replacementNear
-          ? "release-before-replacement"
-          : carryAge >= 2.6
-            ? "carry-deadline-drop"
-            : "fallback-secondary-site",
+        score: 112,
+        priority: 99,
+        reason: carryAge >= 8
+          ? "carry-deadline-drop"
+          : !primaryGoal
+            ? "no-better-site-place-now"
+            : danger || nearestDistance < 170
+              ? "emergency-secondary-site"
+              : "fallback-secondary-site",
         sourceKind: "turret",
         turretRole,
         targetSlot: -1,
@@ -2712,8 +3114,8 @@ function __tfaiCollectOpportunities(e, t) {
         carriedKind: "turret",
         turretRole,
         goal: primaryGoal,
-        score: 79,
-        priority: 85,
+        score: 94,
+        priority: 97,
         reason: `carry-turret-to-${turretRole}-site`,
         sourceKind: "turret",
         targetSlot: -1,
@@ -3018,6 +3420,33 @@ function __tfaiArbitrateTasks(e, t, opportunities) {
       pool: [safety],
     };
   }
+  if (__tfaiHoldingTurret(t)) {
+    const reserved = opportunities
+      .filter(
+        (item) =>
+          item.mode === "turret" ||
+          (item.mode === "carry" && item.carriedKind === "turret") ||
+          (item.mode === "loot" && item.preservesTurret === true),
+      )
+      .sort(
+        (a, b) =>
+          (b.mode === "turret" ? b.priority + 20 : b.priority) -
+            (a.mode === "turret" ? a.priority + 20 : a.priority) ||
+          b.score - a.score,
+      );
+    if (reserved.length) {
+      return {
+        task: "develop",
+        pKill: 0,
+        pDevelop: 1,
+        reason: "reserved-unspent-turret",
+        alternative: "deploy-before-any-loot-or-combat",
+        bonusKill: 0,
+        bonusDevelop: 0,
+        pool: reserved,
+      };
+    }
+  }
   const killItems = opportunities.filter((item) => __tfaiTaskOf(item) === "kill");
   const developItems = opportunities.filter((item) => __tfaiTaskOf(item) === "develop");
   const best = (items) => items.slice().sort((a, b) => b.score - a.score)[0];
@@ -3241,6 +3670,18 @@ function __tfaiUpdatePlan(e, t) {
     state.nextAt = now + profile.interval;
     state.roundStartedAt = now;
   }
+  const turretReservationInterrupt =
+    __tfaiHoldingTurret(t) &&
+    t.utilityQueue.length === 0 &&
+    state.plan &&
+    state.plan.mode !== "turret" &&
+    state.plan.mode !== "carry";
+  if (turretReservationInterrupt) {
+    // 行走中刚碰到炮台箱时，旧计划可能仍是 loot/engage。该帧立即解除锁定，
+    // 防止按旧目标继续滑进下一只箱子，把尚未放置的炮台覆盖掉。
+    state.plan.lockedUntil = -Infinity;
+    state.nextAt = now;
+  }
   if (
     state.plan?.goal &&
     ["roam", "carry", "retreat"].includes(state.plan.mode) &&
@@ -3297,6 +3738,7 @@ function __tfaiUpdatePlan(e, t) {
     __tfaiPlanValid(e, t, state.plan) &&
     profile.switchMargin > 0 &&
     !siegeInterrupted &&
+    !turretReservationInterrupt &&
     next.mode !== state.plan.mode &&
     next.score < state.score + profile.switchMargin
   ) {
@@ -3312,7 +3754,7 @@ function __tfaiUpdatePlan(e, t) {
   const lockSeconds =
     next.mode === "carry"
       ? next.carriedKind === "turret"
-        ? 3.2
+        ? 8.5
         : 6
       : {
           contain: 9,
@@ -3373,22 +3815,14 @@ function __tfaiLootMove(e, t, base, plan) {
     objective = { x: crate.x, y: crate.y };
   }
   if (!objective) return null;
-  let goal = { x: objective.x, y: objective.y };
-  if (!pt(e.maze, t.x, t.y, objective.x, objective.y)) {
-    const path = Zo(e, En(e, t.x, t.y), En(e, objective.x, objective.y));
-    if (path.length > 1) {
-      const next = path[1];
-      goal = mt(e.maze, next % e.maze.cols, Math.floor(next / e.maze.cols));
-    }
-  }
-  const desired = Math.atan2(goal.y - t.y, goal.x - t.x);
-  const delta = __tfaiAngleDelta(desired, t.angle);
-  const steer = __tfaiSteer(t, desired);
-  return __tfaiDone(e, t, "loot", "move", plan.reason, base, {
-    throttle: Math.abs(delta) < 0.95 ? 1 : 0.25,
-    steer,
-    fire: false,
-  });
+  return __tfaiMoveAlongPath(
+    e,
+    t,
+    base,
+    objective,
+    plan.mode,
+    plan.reason,
+  );
 }
 
 function __tfaiTurretRange(e, turret) {
@@ -3595,7 +4029,7 @@ function __tfaiApply(e, t, input) {
 
 /* 测试与诊断钩子；不影响正常对局。 */
 const __tfaiInspect = Object.freeze({
-  version: "2026.12.16-ai-strategy-13",
+  version: "2026.12.16-ai-strategy-15",
   applies: (tank) => __tfaiVeteran.has(tank?.aiKind),
   apply: __tfaiApply,
   previewTurret: __tfaiPreviewTurret,
@@ -3609,6 +4043,11 @@ const __tfaiInspect = Object.freeze({
   firePoolCommitRange: __tfaiFirePoolCommitRange,
   collectOpportunities: __tfaiCollectOpportunities,
   resourceHead: __tfaiResourceHead,
+  planRoute: __tfaiPlanRoute,
+  clearance: __tfaiClearance,
+  moveAlongPath: __tfaiMoveAlongPath,
+  wallStances: __tfaiWallStances,
+  bestWallMove: __tfaiBestWallMove,
   updatePlan: __tfaiUpdatePlan,
   activePlan: __tfaiActivePlan,
   profiles: __tfaiProfiles,
