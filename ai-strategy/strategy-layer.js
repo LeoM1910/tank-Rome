@@ -116,19 +116,30 @@ const __tfaiGunUpgradeSet = new Set([
   "split",
   "nuke",
   "ricochet",
+  "laser",
+  "sray",
+  "trueDamage",
 ]);
 const __tfaiGrowthTurretActions = new Set([
   "puppet",
   "smoke",
   "invisibility",
-  "frost",
   "sprint",
 ]);
 const __tfaiCombatTurretActions = new Set([
   "freeze",
+  "frost",
   "trueDamage",
   "electricArc",
   "demolition",
+  "fragment",
+  "gatling",
+  "homing",
+  "split",
+  "nuke",
+  "ricochet",
+  "laser",
+  "sray",
 ]);
 
 function __tfaiClamp(value, low, high) {
@@ -250,6 +261,16 @@ function __tfaiCollectHazards(e, t) {
   }
   const auras = [];
   const lasers = [];
+  const armedFirePools = [];
+  for (const enemy of e.tanks) {
+    if (!enemy.alive || enemy.slot === t.slot || !be(e, t, enemy)) continue;
+    if (__tfaiResourceHead(enemy) !== "firePool") continue;
+    armedFirePools.push({
+      x: enemy.x,
+      y: enemy.y,
+      owner: enemy.slot,
+    });
+  }
   for (const turret of __tfaiHostileTurrets(e, t)) {
     if (turret.weapon === "freeze" || turret.weapon === "frost") {
       const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
@@ -263,7 +284,7 @@ function __tfaiCollectHazards(e, t) {
       lasers.push(turret);
     }
   }
-  return { pools, arcs, auras, lasers };
+  return { pools, arcs, auras, lasers, armedFirePools };
 }
 
 function __tfaiHazardsPresent(hazards) {
@@ -271,7 +292,8 @@ function __tfaiHazardsPresent(hazards) {
     hazards.pools.length > 0 ||
     hazards.arcs.length > 0 ||
     hazards.auras.length > 0 ||
-    hazards.lasers.length > 0
+    hazards.lasers.length > 0 ||
+    hazards.armedFirePools.length > 0
   );
 }
 
@@ -312,7 +334,28 @@ function __tfaiHazardRiskAt(e, t, hazards, x, y, time) {
     );
     if (lateral <= tankRadius + 10) risk += 620 * (turret.laserCharge > 0 ? 1 : 0.55);
   }
+  for (const enemy of hazards.armedFirePools) {
+    // 对手手里的火池和已经落地的火池是两种威胁。这里约束的是“还没交”的牌：
+    // 进入爆发半径后，第一跳可能在来不及开出掩体前命中；邻接缓冲区用于让车体
+    // 提前转向并拉开，而不是等火池出现后再从边缘往外挤。
+    const poolRadius = Number.isFinite(Er) ? Er : 78;
+    const moveSpeed = Number.isFinite(ds) ? ds : 90;
+    const cooldown = Number.isFinite(Pr) ? Pr : 2;
+    const burstRadius = poolRadius + tankRadius + 20;
+    const buffer = Math.max(38, moveSpeed * Math.min(0.62, cooldown * 0.31));
+    const distance = Math.hypot(x - enemy.x, y - enemy.y);
+    const gap = distance - burstRadius;
+    if (gap <= 0) {
+      risk += 760 + (-gap + 1) * 34;
+    } else if (gap < buffer) {
+      risk += (buffer - gap) * (roleRushGuard(t) ? 5.4 : 8.2);
+    }
+  }
   return risk;
+}
+
+function roleRushGuard(t) {
+  return (t.shield ?? 0) >= 2 && (t.weapon === "firePool" || t.weapon === "gatling");
 }
 
 function __tfaiCurrentHazardRisk(e, t) {
@@ -644,25 +687,184 @@ function __tfaiBestWallMove(e, t, action, maxDistance) {
 
 function __tfaiUpgradeCandidate(e, t, action) {
   let best = null;
-  let bestDistance = Infinity;
+  let bestScore = -Infinity;
   const overlap = tt(t) + lt + 0.75;
+  const profile = __tfaiProfile(t);
+  const state = __tfaiAssessGameState(e, t);
   for (const turret of __tfaiOwnTurrets(e, t)) {
     if (turret.weapon === action) continue;
     const distance = Math.hypot(turret.x - t.x, turret.y - t.y);
-    const reach =
-      action === "puppet"
-        ? overlap + 50
-        : action === "trueDamage"
-          ? Math.max(Rr, 320)
-          : Rr;
-    if (distance > reach) continue;
-    if (!pt(e.maze, t.x, t.y, turret.x, turret.y)) continue;
-    if (distance < bestDistance) {
-      best = turret;
-      bestDistance = distance;
+    const role = __tfaiTurretActionRole(action);
+    const roleScore = __tfaiTurretRoleScore(e, t, turret, action, state);
+    // 升级是一个“回防并强化已有资产”的任务，不再要求炮台恰好落在技能射程里。
+    // 射界暂时被墙挡住并不代表不可达；移动层会绕路。这里只比较用途匹配与奔赴成本。
+    const score =
+      roleScore +
+      (distance <= profile.upgradeReach ? 8 : 0) -
+      distance * 0.045 -
+      (turret.weapon === "shell" ? 0 : 2);
+    if (score > bestScore) {
+      bestScore = score;
+      best = { turret, distance, score, role };
     }
   }
-  return best ? { turret: best, distance: bestDistance, overlap } : null;
+  return best
+    ? {
+        turret: best.turret,
+        distance: best.distance,
+        overlap,
+        score: best.score,
+        role: best.role,
+      }
+    : null;
+}
+
+function __tfaiTurretActionRole(action) {
+  if (__tfaiGrowthTurretActions.has(action) || action === "puppet") {
+    return "growth";
+  }
+  if (
+    __tfaiCombatTurretActions.has(action) ||
+    __tfaiGunUpgradeSet.has(action)
+  ) {
+    return "combat";
+  }
+  return null;
+}
+
+function __tfaiPreferredTurretRole(e, t, explicit = null) {
+  if (explicit === "growth" || explicit === "combat") return explicit;
+  const queued = [...t.utilityQueue, t.weapon];
+  for (const action of queued) {
+    const role = __tfaiTurretActionRole(action);
+    if (role) return role;
+  }
+  const state = __tfaiAssessGameState(e, t);
+  return state.posture === "develop" || state.posture === "recover"
+    ? "growth"
+    : "combat";
+}
+
+function __tfaiMoveAlongPath(e, t, base, objective, kind, reason) {
+  if (!objective || He(e, t)) return null;
+  let goal = { x: objective.x, y: objective.y };
+  if (!pt(e.maze, t.x, t.y, objective.x, objective.y)) {
+    const path = Zo(e, En(e, t.x, t.y), En(e, objective.x, objective.y));
+    if (path.length > 1) {
+      const next = path[1];
+      goal = mt(e.maze, next % e.maze.cols, Math.floor(next / e.maze.cols));
+    }
+  }
+  const desired = Math.atan2(goal.y - t.y, goal.x - t.x);
+  const delta = __tfaiAngleDelta(desired, t.angle);
+  return __tfaiDone(e, t, kind, "move", reason, base, {
+    throttle: Math.abs(delta) < 0.95 ? 0.95 : 0.2,
+    steer: __tfaiSteer(t, desired),
+    fire: false,
+  });
+}
+
+function __tfaiUpgradeTravel(e, t, base, action, candidate = null) {
+  const target = candidate ?? __tfaiUpgradeCandidate(e, t, action);
+  if (!target) return null;
+  const nearest = __tfaiVisibleHostiles(e, t).reduce(
+    (best, enemy) => Math.min(best, Math.hypot(enemy.x - t.x, enemy.y - t.y)),
+    Infinity,
+  );
+  if (nearest < 108) return null;
+  return __tfaiMoveAlongPath(
+    e,
+    t,
+    base,
+    target.turret,
+    "upgradeTravel",
+    `return-to-${action}-turret`,
+  );
+}
+
+function __tfaiSegmentEnemyBlocks(tank, turret, enemies, radius) {
+  const vx = turret.x - tank.x;
+  const vy = turret.y - tank.y;
+  const lengthSquared = vx * vx + vy * vy;
+  if (lengthSquared < 1e-6) return false;
+  return enemies.some((enemy) => {
+    const px = enemy.x - tank.x;
+    const py = enemy.y - tank.y;
+    const along = (px * vx + py * vy) / lengthSquared;
+    if (along <= 0.02 || along >= 0.99) return false;
+    const closestX = tank.x + vx * along;
+    const closestY = tank.y + vy * along;
+    return Math.hypot(enemy.x - closestX, enemy.y - closestY) <= radius;
+  });
+}
+
+/*
+ * 散射、加特林、爆裂、核弹、反弹、跟踪、激光、S射线和真伤弹都能直接命中己方
+ * 炮台并把它升级。旧逻辑只定义了这个集合，却从未让这些武器对准炮台。
+ * 这里只在弹道无墙、且不会先打到敌人的稳定窗口开火；换线前先走到可射击位置。
+ */
+function __tfaiGunUpgrade(e, t, base, action) {
+  const plan = __tfaiActivePlan(t);
+  if (
+    !plan ||
+    plan.mode !== "upgradeTurret" ||
+    plan.sourceKind !== action ||
+    t.utilityQueue.length > 0 ||
+    t.ammo <= 0
+  ) {
+    return __tfaiDone(e, t, "gunUpgrade", "hold", "not-current-upgrade", base, {
+      fire: false,
+    });
+  }
+  const candidate = __tfaiUpgradeCandidate(e, t, action);
+  if (!candidate) {
+    return __tfaiDone(e, t, "gunUpgrade", "hold", "no-turret", base, {
+      fire: false,
+    });
+  }
+  const turret = candidate.turret;
+  const dx = turret.x - t.x;
+  const dy = turret.y - t.y;
+  const distance = Math.hypot(dx, dy);
+  const clear =
+    pt(e.maze, t.x, t.y, turret.x, turret.y) &&
+    !__tfaiSegmentEnemyBlocks(
+      t,
+      turret,
+      __tfaiHostiles(e, t),
+      lt + tt(t) + 8,
+    );
+  if (!clear) {
+    return (
+      __tfaiUpgradeTravel(e, t, base, action, candidate) ??
+      __tfaiDone(e, t, "gunUpgrade", "hold", "blocked-firing-line", base, {
+        throttle: 0,
+        steer: 0,
+        fire: false,
+      })
+    );
+  }
+  const desired = Math.atan2(dy, dx);
+  const steer = __tfaiSteer(t, desired);
+  const after = __tfaiAfterSteer(t, steer, desired);
+  const tolerance = Math.min(
+    0.16,
+    Math.max(0.018, Math.atan2(lt + 4, Math.max(34, distance)) * 0.78),
+  );
+  const ready = __tfaiReady(t) && (t.ammo ?? 0) > 0;
+  return __tfaiDone(
+    e,
+    t,
+    "gunUpgrade",
+    ready && after <= tolerance ? "empower" : "aim",
+    ready && after <= tolerance ? "feed-weapon-to-turret" : "line-up-own-turret",
+    base,
+    {
+      throttle: 0,
+      steer,
+      fire: ready && after <= tolerance,
+    },
+  );
 }
 
 function __tfaiAimUpgrade(e, t, base, action, candidate) {
@@ -885,17 +1087,9 @@ function __tfaiPuppet(e, t, base) {
 function __tfaiSupportUpgrade(e, t, base, action) {
   const plan = __tfaiActivePlan(t);
   if (!plan || plan.mode !== "upgradeTurret" || !__tfaiReady(t)) return null;
-  const overlap = tt(t) + lt + 0.75;
-  const turrets = __tfaiOwnTurrets(e, t).filter(
-    (turret) => turret.weapon !== action,
-  );
-  if (!turrets.length) return null;
-  turrets.sort(
-    (a, b) =>
-      Math.hypot(a.x - t.x, a.y - t.y) - Math.hypot(b.x - t.x, b.y - t.y),
-  );
-  const turret = turrets[0];
-  const distance = Math.hypot(turret.x - t.x, turret.y - t.y);
+  const candidate = __tfaiUpgradeCandidate(e, t, action);
+  if (!candidate) return null;
+  const { turret, distance, overlap } = candidate;
   const profile = __tfaiProfile(t);
   if (distance > profile.upgradeReach) return null;
   const hostile = __tfaiVisibleHostiles(e, t);
@@ -986,8 +1180,101 @@ function __tfaiPreviewTurret(e, t, heading) {
   return null;
 }
 
+/*
+ * 新炮台从 0 岁开始只有基础射程，不能拿全局时间 e.time 当作它的成长时间。
+ * 落点价值由四部分组成：
+ *   1. 真实交火覆盖：以敌方当前位置、前方出口、向己方移动的路径、资源点和
+ *      路口作为加权样本，必须在该炮台实际射界与无遮挡射线下才算覆盖；
+ *   2. 布防质量：敌方炮台覆盖区是重罚项；掩体看车体周围墙体，而不是只看
+ *      “离墙近”；与己炮台距离适中形成交叉火力，过近则视为重复布防；
+ *   3. 武器用途：傀儡/烟雾等成长炮台藏在我方控制区；冰冻、加特林、激光、
+ *      电弧、真伤等压制炮台前出到能封住敌人来路的位置；
+ *   4. 奔赴成本：同一份价值下不绕远路，第二座尽量补足第一座的射界盲区。
+ */
+function __tfaiTurretSiteCoverage(
+  e,
+  t,
+  spot,
+  role,
+  range,
+  enemies,
+  ownTurrets,
+) {
+  const weights = new Map();
+  const add = (cell, weight) => {
+    if (!Number.isInteger(cell) || cell < 0 || cell >= e.maze.cols * e.maze.rows) {
+      return;
+    }
+    weights.set(cell, Math.max(weights.get(cell) ?? 0, weight));
+  };
+  for (const enemy of enemies) {
+    const cell = En(e, enemy.x, enemy.y);
+    add(cell, 10);
+    for (const exit of Oi(e, cell)) add(exit, 4.8);
+    const path = Zo(e, cell, En(e, t.x, t.y));
+    for (let index = 1; index < Math.min(path.length, 13); index += 1) {
+      add(path[index], Math.max(1.25, 5.8 - index * 0.36));
+    }
+  }
+  for (const crate of e.crates) {
+    if (crate.taken || crate.fall > 0) continue;
+    const weight = Math.min(5.2, 1.8 + (__tfaiCratePriority[crate.weapon] ?? 12) * 0.12);
+    add(En(e, crate.x, crate.y), weight);
+  }
+  const ownCell = En(e, t.x, t.y);
+  for (const exit of Oi(e, ownCell)) add(exit, role === "growth" ? 3.2 : 2.2);
+
+  let raw = 0;
+  let covered = 0;
+  let unique = 0;
+  const existing = ownTurrets.map((turret) => ({
+    turret,
+    range: __tfaiTurretRange(e, turret),
+  }));
+  for (let cell = 0; cell < e.maze.cols * e.maze.rows; cell += 1) {
+    const exits = Oi(e, cell);
+    const corridor =
+      exits.length >= 3 ? 1.15 : exits.length <= 1 ? 0.55 : exits.length === 2 ? 0.38 : 0;
+    if (corridor > 0) {
+      weights.set(cell, Math.max(weights.get(cell) ?? 0, corridor));
+    }
+  }
+  for (const [cell, weight] of weights) {
+    const point = mt(
+      e.maze,
+      cell % e.maze.cols,
+      Math.floor(cell / e.maze.cols),
+    );
+    if (Math.hypot(point.x - spot.x, point.y - spot.y) > range) continue;
+    if (!pt(e.maze, spot.x, spot.y, point.x, point.y)) continue;
+    raw += weight;
+    const alreadyCovered = existing.some(
+      ({ turret, range: oldRange }) =>
+        Math.hypot(point.x - turret.x, point.y - turret.y) <= oldRange &&
+        pt(e.maze, turret.x, turret.y, point.x, point.y),
+    );
+    if (!alreadyCovered) {
+      covered += weight;
+      unique += weight;
+    } else {
+      covered += weight * 0.32;
+    }
+  }
+  // 交叉火力有价值，但第二座炮台首先应该补盲，而不是复制第一座的射界。
+  return {
+    covered: raw > 0 ? covered / Math.sqrt(raw) : 0,
+    unique: raw > 0 ? unique / Math.sqrt(raw) : 0,
+  };
+}
+
 function __tfaiTurretSpotScore(e, t, spot, role = null) {
   if (!spot) return -Infinity;
+  const state = __tfaiAssessGameState(e, t);
+  const turretRole = __tfaiPreferredTurretRole(e, t, role);
+  const enemies = __tfaiHostiles(e, t);
+  const ownTurrets = __tfaiOwnTurrets(e, t);
+  const hostileTurrets = __tfaiHostileTurrets(e, t);
+
   let walls = 0;
   for (const radius of [lt + 13, lt + 28]) {
     for (let index = 0; index < 12; index += 1) {
@@ -1006,52 +1293,115 @@ function __tfaiTurretSpotScore(e, t, spot, role = null) {
     }
   }
   const cover = walls === 0 ? -10 : 27 - Math.abs(walls - 4) * 2.4;
-  const enemies = __tfaiHostiles(e, t);
+
   let nearest = Infinity;
   let visible = 0;
+  let directThreat = 0;
   for (const enemy of enemies) {
     const distance = Math.hypot(enemy.x - spot.x, enemy.y - spot.y);
     nearest = Math.min(nearest, distance);
     if (
-      distance <= Xc(e.maze, e.time, e.turretRangeGrowthRate) &&
+      distance <= 245 &&
       pt(e.maze, spot.x, spot.y, enemy.x, enemy.y)
     ) {
       visible += 1;
+      directThreat = Math.max(directThreat, 1 - distance / 245);
     }
   }
-  const coverage = visible > 0 ? Math.min(20, 7 + visible * 6) : 0;
-  const projection =
-    nearest === Infinity ? 0 : Math.max(0, 13 - Math.max(0, nearest - 85) / 35);
-  const tooForward = nearest < 105 ? -12 : 0;
-  let cluster = 0;
-  for (const turret of __tfaiOwnTurrets(e, t)) {
-    const distance = Math.hypot(turret.x - spot.x, turret.y - spot.y);
-    if (distance > lt * 2 + 4 && distance < 145) cluster = 6;
+
+  // 初始射程不是 e.time 的函数；按刚落地后很短一段成长窗口评估最可靠。
+  const range = Xc(e.maze, 1.5, e.turretRangeGrowthRate ?? 0);
+  const lanes = __tfaiTurretSiteCoverage(
+    e,
+    t,
+    spot,
+    turretRole,
+    range,
+    enemies,
+    ownTurrets,
+  );
+  const coverage =
+    turretRole === "growth"
+      ? Math.min(22, lanes.covered * 3.6 + lanes.unique * 1.3)
+      : Math.min(42, lanes.covered * 5.2 + lanes.unique * 4.6);
+
+  let hostileCoveragePenalty = 0;
+  let insideHostile = 0;
+  for (const turret of hostileTurrets) {
+    const oldRange = __tfaiTurretRange(e, turret);
+    const distance = Math.hypot(spot.x - turret.x, spot.y - turret.y);
+    if (distance < oldRange + lt + 13) {
+      insideHostile += 1;
+      hostileCoveragePenalty -=
+        (turretRole === "growth" ? 58 : 39) *
+        (1 - Math.min(1, distance / (oldRange + lt + 13)) + 0.35);
+    }
   }
-  const state = __tfaiAssessGameState(e, t);
-  const turretRole =
-    role ||
-    (state.posture === "develop" || state.posture === "recover"
-      ? "growth"
-      : "combat");
+  if (insideHostile >= 2) hostileCoveragePenalty -= 24;
+  hostileCoveragePenalty = Math.max(-105, hostileCoveragePenalty);
+
+  const hazards = __tfaiCollectHazards(e, t);
+  const hazardPenalty = __tfaiHazardsPresent(hazards)
+    ? Math.min(
+        turretRole === "growth" ? 48 : 32,
+        __tfaiHazardRiskAt(e, t, hazards, spot.x, spot.y, 0) * 0.22,
+      )
+    : 0;
+
+  let coveredByOwnZone = false;
+  for (const turret of ownTurrets) {
+    if (
+      Math.hypot(spot.x - turret.x, spot.y - turret.y) <=
+      __tfaiTurretRange(e, turret) + 18
+    ) {
+      coveredByOwnZone = true;
+      break;
+    }
+  }
+  if (
+    (e.puppets ?? []).some(
+      (puppet) =>
+        !puppet.dead &&
+        __tfaiOwnedBy(e, t, puppet.owner) &&
+        Math.hypot(spot.x - puppet.x, spot.y - puppet.y) <= 115,
+    )
+  ) {
+    coveredByOwnZone = true;
+  }
+
+  let crossfire = 0;
+  for (const turret of ownTurrets) {
+    const distance = Math.hypot(turret.x - spot.x, turret.y - spot.y);
+    if (distance < lt * 2 + 12) crossfire -= 18;
+    else if (distance < 92) crossfire -= 9;
+    else if (distance <= 235) crossfire += turretRole === "growth" ? 4 : 9;
+  }
+
   let roleScore = 0;
   if (turretRole === "growth") {
-    roleScore += nearest > 235 ? 18 : nearest < 165 ? -24 : 0;
-    if (
-      enemies.some(
-        (enemy) =>
-          Math.hypot(enemy.x - spot.x, enemy.y - spot.y) < 300 &&
-          pt(e.maze, spot.x, spot.y, enemy.x, enemy.y),
-      )
-    ) {
-      roleScore -= 15;
-    }
-    if (state.coveredByOwnZone) roleScore += 7;
+    roleScore += nearest > 270 ? 18 : nearest > 225 ? 10 : nearest < 175 ? -28 : 0;
+    if (directThreat > 0) roleScore -= 12 + directThreat * 24;
+    if (coveredByOwnZone) roleScore += 12;
+    roleScore -= Math.max(0, 72 - Math.min(
+      spot.x,
+      spot.y,
+      e.maze.width - spot.x,
+      e.maze.height - spot.y,
+    )) * 0.11;
   } else {
-    roleScore += nearest > 105 && nearest < 390 ? 12 : 0;
-    if (visible > 0) roleScore += 6;
+    roleScore += nearest > 115 && nearest < 410 ? 13 : nearest <= 96 ? -24 : 0;
+    if (visible > 0) roleScore += 7;
+    // 交战炮台应该逼住路线，但不应无遮拦地站在对手枪口下。
+    if (nearest < 210 && directThreat > 0.55 && walls < 3) roleScore -= 15;
   }
-  return cover + coverage + projection + tooForward + cluster + roleScore;
+  return (
+    cover +
+    coverage +
+    crossfire +
+    roleScore +
+    hostileCoveragePenalty -
+    hazardPenalty
+  );
 }
 
 function __tfaiChooseTurretHeading(e, t, role = null) {
@@ -1159,6 +1509,11 @@ function __tfaiIntercept(origin, target, projectileSpeed, fallbackTime = 0) {
   return { x, y, time };
 }
 
+function __tfaiFirePoolCommitRange(enemy) {
+  const radius = Number.isFinite(Er) ? Er : 78;
+  return radius + tt(enemy) + 32;
+}
+
 function __tfaiFirePool(e, t, base) {
   const plan = __tfaiActivePlan(t);
   if (!plan || plan.mode !== "firePool") {
@@ -1194,10 +1549,14 @@ function __tfaiFirePool(e, t, base) {
     }
     const distance = Math.hypot(lead.x - t.x, lead.y - t.y);
     const facing = Math.abs(__tfaiAngleDelta(angle, t.angle));
+    const commit = __tfaiFirePoolCommitRange(enemy);
+    const inWindow = distance <= commit;
     const score =
+      (inWindow ? 92 : 0) +
       cluster * 21 +
       Math.min(16, enemy.shield * 7) -
-      distance * 0.012 -
+      Math.max(0, distance - commit) * 0.19 -
+      distance * 0.008 -
       facing * 7;
     if (score > bestScore) {
       bestScore = score;
@@ -1212,6 +1571,24 @@ function __tfaiFirePool(e, t, base) {
     });
   }
   const ready = __tfaiReady(t);
+  const commit = __tfaiFirePoolCommitRange(target);
+  if (targetDistance > commit) {
+    // 火池的伤害是离散跳伤，远距离先交技能通常只得到一枚能绕开的火团。
+    // 持牌靠近到能覆盖第一跳的窗口再发，期间不把火池当作远程消耗品。
+    return (
+      __tfaiMoveAlongPath(
+        e,
+        t,
+        base,
+        { x: target.x, y: target.y },
+        "firePool",
+        "approach-into-commit-window",
+      ) ??
+      __tfaiDone(e, t, "firePool", "hold", "unable-to-close-distance", base, {
+        fire: false,
+      })
+    );
+  }
   const tolerance = Math.atan2(18, Math.max(34, targetDistance)) + 0.025;
   if (He(e, t)) {
     const after = __tfaiAfterSteer(t, base.steer, targetAngle);
@@ -1225,8 +1602,8 @@ function __tfaiFirePool(e, t, base) {
     e,
     t,
     "firePool",
-    after <= tolerance ? "cast" : "aim",
-    after <= tolerance ? "line-them-up" : "lead-target",
+    after <= tolerance ? "commit" : "aim-close",
+    after <= tolerance ? "close-range-first-burn" : "turn-and-enter-window",
     base,
     {
       throttle: after <= tolerance ? 0 : 0.08,
@@ -1383,7 +1760,15 @@ function __tfaiActivePlan(t) {
 }
 
 function __tfaiResourceHead(t) {
-  return t.utilityQueue[0] ?? (ve(t.weapon) ? t.weapon : null);
+  if (t.utilityQueue[0]) return t.utilityQueue[0];
+  if (ve(t.weapon)) return t.weapon;
+  // 这些是主武器栏里的可消耗弹种，不是游戏原生的“实用武器队列”，
+  // 但它们命中己方炮台同样完成升级，必须参与资源识别和计划有效性校验。
+  if (__tfaiGunUpgradeSet.has(t.weapon) && (t.ammo ?? 0) > 0) {
+    return t.weapon;
+  }
+  if (t.weapon === "firePool" && (t.ammo ?? 0) > 0) return t.weapon;
+  return null;
 }
 
 function __tfaiPreviewClicks(t, count = 3) {
@@ -1463,6 +1848,13 @@ function __tfaiPlanValid(e, t, plan) {
     plan.mode === "carry" &&
     plan.goal &&
     Math.hypot(plan.goal.x - t.x, plan.goal.y - t.y) <= 22
+  ) {
+    return false;
+  }
+  if (
+    plan.mode === "roam" &&
+    plan.goal &&
+    Math.hypot(plan.goal.x - t.x, plan.goal.y - t.y) <= 26
   ) {
     return false;
   }
@@ -1725,39 +2117,111 @@ function __tfaiSafeDevelopCell(e, t) {
   return best;
 }
 
-function __tfaiDeployPrimaryGoal(e, t, kind) {
-  const gameState = __tfaiAssessGameState(e, t);
-  const secondTurret = kind === "turret" && t.ammo === 1;
-  if (
-    kind === "puppet" ||
-    (!secondTurret && (gameState.posture === "develop" || gameState.posture === "recover"))
-  ) {
-    return __tfaiSafeDevelopCell(e, t);
-  }
+/*
+ * 无迫近威胁、也没有明确高价值目标时使用的主动发育锚点。
+ * 它不再直接返回“离敌人最远的角落”，而是在可安全到达的交汇路口、
+ * 资源可达方向、己方炮台保护圈之间选一个可执行位置；到达后会换下一个，
+ * 因此不会把同一个点当成长期发呆位置，更不会把 idle 当成合法计划。
+ */
+function __tfaiDevelopmentCell(e, t) {
   const enemies = __tfaiHostiles(e, t);
+  const hostileTurrets = __tfaiHostileTurrets(e, t);
+  const ownTurrets = __tfaiOwnTurrets(e, t);
+  const hazards = __tfaiCollectHazards(e, t);
+  const crates = e.crates.filter((crate) => !crate.taken && crate.fall <= 0);
+  const centerX = e.maze.width / 2;
+  const centerY = e.maze.height / 2;
   let best = null;
   let bestScore = -Infinity;
   for (let row = 0; row < e.maze.rows; row += 1) {
     for (let col = 0; col < e.maze.cols; col += 1) {
       const point = mt(e.maze, col, row);
       if (B(e.maze, point.x, point.y, U + 6)) continue;
-      let nearest = Infinity;
-      let covered = 0;
+      const travel = Math.hypot(point.x - t.x, point.y - t.y);
+      if (travel < 34) continue;
+      let nearestEnemy = 500;
       for (const enemy of enemies) {
-        const distance = Math.hypot(point.x - enemy.x, point.y - enemy.y);
-        nearest = Math.min(nearest, distance);
-        if (distance < 390 && pt(e.maze, point.x, point.y, enemy.x, enemy.y)) covered += 1;
+        nearestEnemy = Math.min(
+          nearestEnemy,
+          Math.hypot(point.x - enemy.x, point.y - enemy.y),
+        );
       }
+      let score = Math.min(nearestEnemy, 390) * 0.46;
+      for (const turret of hostileTurrets) {
+        const distance = Math.hypot(point.x - turret.x, point.y - turret.y);
+        const range = __tfaiTurretRange(e, turret);
+        if (distance < range + 52) {
+          score -= 120 + (range + 52 - distance) * 1.3;
+        }
+      }
+      if (__tfaiHazardsPresent(hazards)) {
+        score -= Math.min(
+          140,
+          __tfaiHazardRiskAt(e, t, hazards, point.x, point.y, 0) * 0.2,
+        );
+      }
+      const exits = Oi(e, En(e, point.x, point.y)).length;
+      score += exits >= 3 ? 27 : exits === 2 ? 12 : exits === 1 ? -8 : 0;
+      const centerDistance = Math.hypot(point.x - centerX, point.y - centerY);
+      score += Math.max(0, 17 - centerDistance / 34);
+      if (crates.length > 0) {
+        let nearestCrate = Infinity;
+        for (const crate of crates) {
+          nearestCrate = Math.min(
+            nearestCrate,
+            Math.hypot(point.x - crate.x, point.y - crate.y),
+          );
+        }
+        score += Math.max(0, 21 - nearestCrate / 19);
+      }
+      if (ownTurrets.length > 0) {
+        const nearestTurret = ownTurrets.reduce(
+          (value, turret) =>
+            Math.min(value, Math.hypot(point.x - turret.x, point.y - turret.y)),
+          Infinity,
+        );
+        score += nearestTurret >= 72 && nearestTurret <= 185 ? 18 : 0;
+      }
+      score -= travel * 0.058;
+      if (score > bestScore) {
+        bestScore = score;
+        best = { ...point, score };
+      }
+    }
+  }
+  return best;
+}
+
+function __tfaiDeployPrimaryGoal(e, t, kind) {
+  const secondTurret = kind === "turret" && t.ammo === 1;
+  const role =
+    kind === "puppet"
+      ? "growth"
+      : secondTurret
+        ? "combat"
+        : __tfaiPreferredTurretRole(e, t);
+  let best = null;
+  let bestScore = -Infinity;
+  for (let row = 0; row < e.maze.rows; row += 1) {
+    for (let col = 0; col < e.maze.cols; col += 1) {
+      const point = mt(e.maze, col, row);
+      if (B(e.maze, point.x, point.y, U + 6)) continue;
+      const occupied =
+        e.turrets.some(
+          (turret) =>
+            !turret.dead &&
+            Math.hypot(turret.x - point.x, turret.y - point.y) < lt * 2 + 8,
+        ) ||
+        e.tanks.some(
+          (tank) =>
+            tank.alive &&
+            Math.hypot(tank.x - point.x, tank.y - point.y) < tt(tank) + lt + 7,
+        );
+      if (occupied) continue;
+      const travel = Math.hypot(point.x - t.x, point.y - t.y);
       const score =
-        covered * 17 +
-        (nearest > 115 && nearest < 350 ? 16 : nearest < 105 ? -25 : 0) -
-        Math.hypot(point.x - t.x, point.y - t.y) * 0.045 -
-        (secondTurret &&
-        __tfaiOwnTurrets(e, t).some(
-          (turret) => Math.hypot(point.x - turret.x, point.y - turret.y) < 92,
-        )
-          ? 60
-          : 0);
+        __tfaiTurretSpotScore(e, t, point, role) -
+        travel * (role === "growth" ? 0.052 : 0.046);
       if (score > bestScore) {
         bestScore = score;
         best = point;
@@ -2011,46 +2475,54 @@ function __tfaiCollectOpportunities(e, t) {
     resource &&
     (__tfaiUtilitySet.has(resource) ||
       __tfaiSupportUpgradeSet.has(resource) ||
-      resource === "trueDamage")
+      __tfaiGunUpgradeSet.has(resource))
       ? resource
       : null;
   let upgradeCandidate = null;
   if (upgradeAction && upgradeAction !== "fortify") {
     const candidate = __tfaiUpgradeCandidate(e, t, upgradeAction);
     upgradeCandidate = candidate;
-    if (
-      candidate &&
-      candidate.distance <= profile.upgradeReach + 1 &&
-      !(upgradeAction === "trueDamage" && nearestDistance <= 105)
-    ) {
-      const unsafe = danger || nearestDistance < (profile.name === "strengthened" ? 120 : 105);
-      const overlapBonus = candidate.distance <= candidate.overlap ? 11 : 0;
-      const supportBonus = candidate.turret.weapon === "shell" ? 0 : 7;
-      const roleScore = __tfaiTurretRoleScore(
-        e,
-        t,
-        candidate.turret,
-        upgradeAction,
-        gameState,
-      );
-      opportunities.push({
-        mode: "upgradeTurret",
-        score:
-          76 +
-          overlapBonus +
-          supportBonus -
-          candidate.distance * 0.045 -
-          (unsafe ? 34 : 0) +
+    if (candidate) {
+      const nearby = candidate.distance <= profile.upgradeReach + 1;
+      const unsafe =
+        danger ||
+        nearestDistance < (profile.name === "strengthened" ? 120 : 105) ||
+        (upgradeAction === "trueDamage" && nearestDistance <= 105);
+      // 近处直接做；较远时只在当前没有交火压力的情况下回防。
+      const worthTravel =
+        nearby || (!danger && nearestDistance > 132 && candidate.distance <= 760);
+      if (worthTravel && !(unsafe && !nearby)) {
+        const overlapBonus = candidate.distance <= candidate.overlap ? 11 : 0;
+        const supportBonus = candidate.turret.weapon === "shell" ? 0 : 7;
+        const roleScore = __tfaiTurretRoleScore(
+          e,
+          t,
+          candidate.turret,
+          upgradeAction,
+          gameState,
+        );
+        opportunities.push({
+          mode: "upgradeTurret",
+          score:
+            83 +
+            overlapBonus +
+            supportBonus -
+            candidate.distance * 0.042 -
+            (unsafe ? 30 : 0) +
+            roleScore,
+          priority: unsafe || roleScore < -12 ? 36 : nearby ? 93 : 88,
+          reason: nearby
+            ? `${upgradeAction}-empower-nearby-turret`
+            : `travel-to-${upgradeAction}-turret`,
+          targetTurretId: candidate.turret.id,
+          sourceKind: upgradeAction,
+          targetSlot: -1,
+          distance: candidate.distance,
+          unsafe,
           roleScore,
-        priority: unsafe || roleScore < -12 ? 38 : 91,
-        reason: `${upgradeAction}-to-turret`,
-        targetTurretId: candidate.turret.id,
-        sourceKind: upgradeAction,
-        targetSlot: -1,
-        distance: candidate.distance,
-        unsafe,
-        roleScore,
-      });
+          nearby,
+        });
+      }
     }
   }
 
@@ -2320,17 +2792,25 @@ function __tfaiCollectOpportunities(e, t) {
     visible.length > 0
   ) {
     const shield = Math.max(0, ...visible.map((enemy) => enemy.shield));
+    const fireTarget = nearestInfo?.enemy ?? visible[0];
+    const commit = __tfaiFirePoolCommitRange(fireTarget);
+    const inWindow = nearestDistance <= commit;
     opportunities.push({
       mode: "firePool",
-      score:
-        65 +
-        visible.length * 4.5 +
-        shield * 2 -
-        nearestDistance * 0.022,
-      priority: danger ? 70 : 85,
-      reason: visible.length > 1 ? "multi-target-lane" : "sweep-corridor",
+      score: inWindow
+        ? 96 + shield * 2 + visible.length * 3 - nearestDistance * 0.025
+        : 59 +
+          visible.length * 3 +
+          shield * 1.5 -
+          Math.max(0, nearestDistance - commit) * 0.035,
+      priority: inWindow ? (danger ? 79 : 95) : danger ? 68 : 81,
+      reason: inWindow
+        ? "close-range-commit-now"
+        : "seek-close-range-firepool-window",
       sourceKind: "firePool",
-      targetSlot: nearestInfo?.enemy.slot ?? -1,
+      targetSlot: fireTarget.slot,
+      commitRange: commit,
+      inWindow,
     });
   }
 
@@ -2454,7 +2934,8 @@ function __tfaiCollectOpportunities(e, t) {
   }
 
   const loot = lootOpportunity;
-  if (loot) opportunities.push(loot);
+  // 明确抢不到的资源不构成移动任务；否则会为了一个注定消失的箱子持续追跑。
+  if (loot && !loot.tooSlow) opportunities.push(loot);
   if (
     (gameState.posture === "develop" || gameState.posture === "recover") &&
     localCombat.verdict !== "favorable" &&
@@ -2474,13 +2955,34 @@ function __tfaiCollectOpportunities(e, t) {
       });
     }
   }
-  opportunities.push({
-    mode: "idle",
-    score: 12,
-    priority: 0,
-    reason: "no-actionable-opportunity",
-    targetSlot: -1,
+  const hasExecutableDevelopment = opportunities.some((item) => {
+    if (__tfaiTaskOf(item) !== "develop") return false;
+    if (item.mode === "upgradeTurret" && item.unsafe) return false;
+    return true;
   });
+  if (!hasExecutableDevelopment || (!loot && !danger)) {
+    const goal = __tfaiDevelopmentCell(e, t);
+    if (goal) {
+      opportunities.push({
+        mode: "roam",
+        score:
+          66 +
+          (gameState.posture === "develop" || gameState.posture === "recover"
+            ? 8
+            : 3) +
+          (hasExecutableDevelopment ? -7 : 0),
+        priority: hasExecutableDevelopment ? 77 : 86,
+        reason: hasExecutableDevelopment
+          ? "reposition-for-next-development-window"
+          : "proactive-development-anchor",
+        goal: { x: goal.x, y: goal.y },
+        x: goal.x,
+        y: goal.y,
+        targetSlot: -1,
+        fallbackDevelopment: !hasExecutableDevelopment,
+      });
+    }
+  }
   return opportunities;
 }
 
@@ -2537,7 +3039,8 @@ function __tfaiArbitrateTasks(e, t, opportunities) {
   if (d?.mode === "loot" && d.decision === "recover" && t.shield <= 1) bonusDevelop += 0.38;
   if (d?.mode === "loot" && d.decision === "develop") bonusDevelop += 0.32;
   if (d?.mode === "carry" && d.carriedKind === "turret") bonusDevelop += 0.24;
-  if (d?.mode === "roam" || d?.reason === "roam-and-develop-away-from-pressure") bonusDevelop += 0.06;
+  if (d?.mode === "roam") bonusDevelop += d.fallbackDevelopment ? 0.16 : 0.06;
+  if (d?.mode === "upgradeTurret") bonusDevelop += 0.15;
   const current = __tfaiActivePlan(t);
   const planState = __tfaiPlans.get(t);
   const roundAge = Math.max(0, e.time - (planState?.roundStartedAt ?? e.time));
@@ -2737,6 +3240,28 @@ function __tfaiUpdatePlan(e, t) {
     state.signature = "";
     state.nextAt = now + profile.interval;
     state.roundStartedAt = now;
+  }
+  if (
+    state.plan?.goal &&
+    ["roam", "carry", "retreat"].includes(state.plan.mode) &&
+    now - state.plan.createdAt > 0.48
+  ) {
+    const remaining = Math.hypot(
+      state.plan.goal.x - t.x,
+      state.plan.goal.y - t.y,
+    );
+    if (state.progressPlan !== state.plan) {
+      state.progressPlan = state.plan;
+      state.progressBest = remaining;
+      state.progressAt = now;
+    } else if (remaining < state.progressBest - 2.5) {
+      state.progressBest = remaining;
+      state.progressAt = now;
+    } else if (now - state.progressAt > 0.9) {
+      // 目标仍“有效”但车体没有靠近，继续锁住只会转圈；立刻释放并重判。
+      state.plan.lockedUntil = -Infinity;
+      state.nextAt = now;
+    }
   }
   const nearestThreat = __tfaiNearestHostile(e, t)?.distance ?? Infinity;
   const siegeInterrupted =
@@ -3001,8 +3526,7 @@ function __tfaiApply(e, t, input) {
   ) {
     return input;
   }
-  const utility =
-    t.utilityQueue[0] ?? (ve(t.weapon) ? t.weapon : null);
+  const utility = __tfaiResourceHead(t);
   // 搜索推演会创建大量临时世界；它们复用克隆时的计划，不重复做完整局势扫描。
   const plan = bo.has(e) ? __tfaiActivePlan(t) : __tfaiUpdatePlan(e, t);
   const hazardDodge = __tfaiHazardDodge(e, t, input, __tfaiProfile(t));
@@ -3030,6 +3554,30 @@ function __tfaiApply(e, t, input) {
   if (plan.mode === "siegeTurret") {
     return __tfaiSiegeTurret(e, t, input, plan);
   }
+  if (plan.mode === "upgradeTurret" && utility) {
+    const action = plan.sourceKind ?? utility;
+    if (
+      utility === action &&
+      __tfaiGunUpgradeSet.has(action) &&
+      action !== "trueDamage"
+    ) {
+      return __tfaiGunUpgrade(e, t, input, action);
+    }
+    const target = __tfaiUpgradeCandidate(e, t, action);
+    if (target && target.distance > __tfaiProfile(t).upgradeReach + 1) {
+      const travel = __tfaiUpgradeTravel(e, t, input, action, target);
+      if (travel) return travel;
+      return __tfaiDone(
+        e,
+        t,
+        "upgradeTravel",
+        "hold",
+        "enemy-interrupts-upgrade-approach",
+        input,
+        { fire: false },
+      );
+    }
+  }
   if (utility && __tfaiSupportUpgradeSet.has(utility)) {
     const upgraded = __tfaiSupportUpgrade(e, t, input, utility);
     if (upgraded) return upgraded;
@@ -3047,13 +3595,20 @@ function __tfaiApply(e, t, input) {
 
 /* 测试与诊断钩子；不影响正常对局。 */
 const __tfaiInspect = Object.freeze({
-  version: "2026.12.15-ai-strategy-12",
+  version: "2026.12.16-ai-strategy-13",
   applies: (tank) => __tfaiVeteran.has(tank?.aiKind),
   apply: __tfaiApply,
   previewTurret: __tfaiPreviewTurret,
   turretScore: __tfaiTurretSpotScore,
   wallValue: __tfaiWallValue,
   supportUpgrade: __tfaiSupportUpgrade,
+  gunUpgrade: __tfaiGunUpgrade,
+  upgradeCandidate: __tfaiUpgradeCandidate,
+  deployGoal: __tfaiDeployPrimaryGoal,
+  developmentCell: __tfaiDevelopmentCell,
+  firePoolCommitRange: __tfaiFirePoolCommitRange,
+  collectOpportunities: __tfaiCollectOpportunities,
+  resourceHead: __tfaiResourceHead,
   updatePlan: __tfaiUpdatePlan,
   activePlan: __tfaiActivePlan,
   profiles: __tfaiProfiles,
