@@ -16,6 +16,20 @@ if (bundle.includes(marker)) {
   });
 }
 
+const hardFixes = [
+  [
+    "}else r.speed=0;r.cool=Math.max(0,r.cool-n)",
+    "}else if(r.frozen<=0)Wa(e,r,l,n,M);else r.speed=0;r.cool=Math.max(0,r.cool-n)",
+  ],
+  ["r.fireHeld=r.frozen>0||c?l.fire:f", "r.fireHeld=r.frozen>0||c?!1:f"],
+];
+for (const [from, to] of hardFixes) {
+  if (bundle.split(from).length !== 2) {
+    throw new Error(`Expected exactly one freeze-recovery patch target: ${from}`);
+  }
+  bundle = bundle.replace(from, to);
+}
+
 const renames = [
   ["function Ui(e,t){", "function UiLegacy(e,t){"],
   ["function un(e,t){", "function unLegacy(e,t){"],

@@ -18,6 +18,8 @@ const __tfaiTick = 1 / 60;
 const __tfaiTurn = 3.8;
 const __tfaiMarked = new WeakSet();
 const __tfaiPlans = new WeakMap();
+const __tfaiHazardState = new WeakMap();
+const __tfaiSiegeState = new WeakMap();
 const __tfaiVeteran = new Set(["strengthened", "awakened", "alpha"]);
 const __tfaiUtilitySet = new Set([
   "demolition",
@@ -34,6 +36,10 @@ const __tfaiSupportUpgradeSet = new Set([
   "smoke",
 ]);
 const __tfaiAttackSet = new Set(["turret", "firePool", "trueDamage"]);
+const __tfaiSiegeWeapons = new Set([
+  "shell", "fragment", "gatling", "laser", "sray", "split",
+  "ricochet", "nuke", "trueDamage", "firePool",
+]);
 const __tfaiProfiles = Object.freeze({
   strengthened: {
     name: "strengthened",
@@ -46,6 +52,7 @@ const __tfaiProfiles = Object.freeze({
     turretReposition: false,
     switchMargin: 0,
     horizon: 0,
+    hazardHorizon: 0.45,
   },
   awakened: {
     name: "awakened",
@@ -58,6 +65,7 @@ const __tfaiProfiles = Object.freeze({
     turretReposition: true,
     switchMargin: 6,
     horizon: 0.9,
+    hazardHorizon: 0.65,
   },
   alpha: {
     name: "alpha",
@@ -70,8 +78,58 @@ const __tfaiProfiles = Object.freeze({
     turretReposition: true,
     switchMargin: 8,
     horizon: 2.4,
+    hazardHorizon: 0.85,
   },
 });
+const __tfaiCratePriority = Object.freeze({
+  shield: 25,
+  turret: 28,
+  puppet: 25,
+  freeze: 22,
+  electricArc: 21,
+  trueDamage: 21,
+  firePool: 19,
+  demolition: 18,
+  frost: 16,
+  invisibility: 16,
+  smoke: 15,
+  sprint: 14,
+  blink: 14,
+  nuke: 17,
+  ricochet: 17,
+  laser: 17,
+  sray: 18,
+  homing: 15,
+  split: 15,
+  gatling: 14,
+  fragment: 13,
+  mine: 13,
+  expansion: 13,
+  collapse: 12,
+  fortify: 12,
+  remoteMissile: 12,
+});
+const __tfaiGunUpgradeSet = new Set([
+  "fragment",
+  "gatling",
+  "homing",
+  "split",
+  "nuke",
+  "ricochet",
+]);
+const __tfaiGrowthTurretActions = new Set([
+  "puppet",
+  "smoke",
+  "invisibility",
+  "frost",
+  "sprint",
+]);
+const __tfaiCombatTurretActions = new Set([
+  "freeze",
+  "trueDamage",
+  "electricArc",
+  "demolition",
+]);
 
 function __tfaiClamp(value, low, high) {
   return Math.max(low, Math.min(high, value));
@@ -171,6 +229,189 @@ function __tfaiOwnTurrets(e, t) {
 
 function __tfaiHostileTurrets(e, t) {
   return e.turrets.filter((turret) => !turret.dead && !Qt(e, t.slot, turret));
+}
+
+/* ── 新版场地武器与炮台范围威胁 ───────────────────────────────────── */
+
+function __tfaiOwnedBy(e, t, owner) {
+  return owner === t.slot || G(e, owner, t.slot);
+}
+
+function __tfaiCollectHazards(e, t) {
+  const pools = (e.firePools ?? []).filter(
+    (pool) => !pool.dead && !__tfaiOwnedBy(e, t, pool.owner),
+  );
+  const arcs = [];
+  for (const arc of e.electricArcs ?? []) {
+    if (arc.dead || __tfaiOwnedBy(e, t, arc.owner)) continue;
+    for (const wall of arc.walls ?? []) {
+      arcs.push(__tfaiWallGeometry(e, wall));
+    }
+  }
+  const auras = [];
+  const lasers = [];
+  for (const turret of __tfaiHostileTurrets(e, t)) {
+    if (turret.weapon === "freeze" || turret.weapon === "frost") {
+      const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+      auras.push({
+        x: turret.x,
+        y: turret.y,
+        radius: Xc(e.maze, age, e.turretRangeGrowthRate) * 0.96,
+        weapon: turret.weapon,
+      });
+    } else if (turret.weapon === "laser" && (turret.laserCharge > 0 || turret.cool > 0.9)) {
+      lasers.push(turret);
+    }
+  }
+  return { pools, arcs, auras, lasers };
+}
+
+function __tfaiHazardsPresent(hazards) {
+  return (
+    hazards.pools.length > 0 ||
+    hazards.arcs.length > 0 ||
+    hazards.auras.length > 0 ||
+    hazards.lasers.length > 0
+  );
+}
+
+function __tfaiHazardRiskAt(e, t, hazards, x, y, time) {
+  let risk = 0;
+  const tankRadius = tt(t);
+  for (const pool of hazards.pools) {
+    const px = pool.x + (pool.vx ?? 0) * time;
+    const py = pool.y + (pool.vy ?? 0) * time;
+    const gap =
+      Math.hypot(x - px, y - py) -
+      (pool.radius ?? 20) -
+      tankRadius -
+      7;
+    if (gap <= 0) risk += 900 + (-gap + 1) * 90;
+    else if (gap < 30) risk += (30 - gap) * 6;
+  }
+  for (const geom of hazards.arcs) {
+    const gap =
+      __tfaiPointWallDistance(x, y, geom) -
+      tankRadius -
+      It / 2 -
+      6;
+    if (gap <= 0) risk += 760 + (-gap + 1) * 80;
+    else if (gap < 26) risk += (26 - gap) * 5;
+  }
+  for (const aura of hazards.auras) {
+    const gap = Math.hypot(x - aura.x, y - aura.y) - (aura.radius - tankRadius);
+    if (gap <= 0) risk += aura.weapon === "freeze" ? 520 : 190;
+    else if (gap < 24) risk += (24 - gap) * 2;
+  }
+  for (const turret of hazards.lasers) {
+    if (!pt(e.maze, turret.x, turret.y, x, y)) continue;
+    const dx = x - turret.x;
+    const dy = y - turret.y;
+    const lateral = Math.abs(
+      dx * Math.sin(turret.angle) - dy * Math.cos(turret.angle),
+    );
+    if (lateral <= tankRadius + 10) risk += 620 * (turret.laserCharge > 0 ? 1 : 0.55);
+  }
+  return risk;
+}
+
+function __tfaiCurrentHazardRisk(e, t) {
+  const hazards = __tfaiCollectHazards(e, t);
+  if (!__tfaiHazardsPresent(hazards)) return 0;
+  return __tfaiHazardRiskAt(e, t, hazards, t.x, t.y, 0);
+}
+
+function __tfaiHazardDodge(e, t, input, profile) {
+  const hazards = __tfaiCollectHazards(e, t);
+  if (!__tfaiHazardsPresent(hazards)) return null;
+  const hazardState =
+    __tfaiHazardState.get(t) ?? { steer: 0, throttle: 0, until: -1 };
+  __tfaiHazardState.set(t, hazardState);
+  const ticks = Math.max(18, Math.ceil(profile.hazardHorizon / __tfaiTick));
+  const forwardSpeed = 130;
+  const reverseSpeed = 90;
+  const maze = e.maze;
+
+  function simulate(throttle, steer) {
+    let x = t.x;
+    let y = t.y;
+    let angle = t.angle;
+    let risk = 0;
+    let closest = Infinity;
+    for (let index = 1; index <= ticks; index += 1) {
+      angle += steer * __tfaiTurn * __tfaiTick;
+      const speed = throttle > 0 ? forwardSpeed * throttle : reverseSpeed * throttle;
+      const nx = x + Math.cos(angle) * speed * __tfaiTick;
+      const ny = y + Math.sin(angle) * speed * __tfaiTick;
+      if (!B(maze, nx, y, U)) x = nx;
+      if (!B(maze, x, ny, U)) y = ny;
+      const stepRisk = __tfaiHazardRiskAt(
+        e,
+        t,
+        hazards,
+        x,
+        y,
+        index * __tfaiTick,
+      );
+      risk += stepRisk;
+      closest = Math.min(closest, stepRisk);
+      if (risk > 5000) break;
+    }
+    return { risk, closest, throttle, steer };
+  }
+
+  const baseline = simulate(input.throttle ?? 0, input.steer ?? 0);
+  if (baseline.risk <= 0) {
+    if (e.time >= hazardState.until) {
+      hazardState.steer = 0;
+      hazardState.throttle = 0;
+    }
+    return null;
+  }
+  const candidates = [{ throttle: input.throttle ?? 0, steer: input.steer ?? 0, bias: 0 }];
+  for (const throttle of [0, 1, -1]) {
+    candidates.push({ throttle, steer: 0, bias: 3 });
+    for (const desired of [
+      t.angle - 1.25,
+      t.angle + 1.25,
+      t.angle - 0.65,
+      t.angle + 0.65,
+      t.angle + Math.PI,
+      t.angle + 1.75,
+      t.angle - 1.75,
+    ]) {
+      candidates.push({
+        throttle,
+        steer: __tfaiSteer(t, desired),
+        bias: 9,
+      });
+    }
+  }
+  let best = baseline;
+  let bestScore = baseline.risk;
+  for (const candidate of candidates) {
+    const result = simulate(candidate.throttle, candidate.steer);
+    const continuity =
+      e.time < hazardState.until &&
+      Math.sign(candidate.steer) === Math.sign(hazardState.steer) &&
+      Math.sign(candidate.throttle) === Math.sign(hazardState.throttle)
+        ? -18
+        : 0;
+    const score = result.risk + candidate.bias + continuity;
+    if (score < bestScore) {
+      bestScore = score;
+      best = { ...result, bias: candidate.bias };
+    }
+  }
+  if (bestScore >= baseline.risk - 1) return null;
+  hazardState.steer = best.steer;
+  hazardState.throttle = best.throttle;
+  hazardState.until = e.time + 0.38;
+  return {
+    throttle: best.throttle,
+    steer: best.steer,
+    fire: false,
+  };
 }
 
 function __tfaiSameWall(a, b) {
@@ -296,6 +537,26 @@ function __tfaiDemolitionValue(e, t, wall) {
       )
     ) {
       value -= 52;
+    }
+  }
+  for (const enemy of e.tanks.filter((tank) => tank.alive && be(e, t, tank))) {
+    const cell = En(e, enemy.x, enemy.y);
+    const exits = Oi(e, cell);
+    if (exits.length < 1 || exits.length > 2) continue;
+    const col = cell % e.maze.cols;
+    const row = Math.floor(cell / e.maze.cols);
+    for (const neighbor of exits) {
+      const ncol = neighbor % e.maze.cols;
+      const nrow = Math.floor(neighbor / e.maze.cols);
+      const edge =
+        ncol === col + 1
+          ? { orientation: 0, x: col + 1, y: row }
+          : ncol === col - 1
+            ? { orientation: 0, x: col, y: row }
+            : nrow === row + 1
+              ? { orientation: 1, x: col, y: row + 1 }
+              : { orientation: 1, x: col, y: row };
+      if (__tfaiSameWall(edge, wall)) value -= exits.length === 1 ? 110 : 74;
     }
   }
   return value;
@@ -530,6 +791,31 @@ function __tfaiFortify(e, t, base) {
     });
   }
   const actual = Sa(e, t, "fortify");
+  if (plan.wall) {
+    if (
+      actual.valid &&
+      __tfaiSameWall(actual.wall, plan.wall) &&
+      __tfaiReady(t)
+    ) {
+      return __tfaiDone(e, t, "fortify", "build", plan.reason, base, {
+        throttle: Math.min(base.throttle ?? 0, -0.32),
+        fire: true,
+      });
+    }
+    if (!He(e, t) && plan.approach) {
+      const geom = __tfaiWallGeometry(e, plan.wall);
+      const approachDistance = Math.hypot(
+        plan.approach.x - t.x,
+        plan.approach.y - t.y,
+      );
+      const desired = Math.atan2(geom.cy - t.y, geom.cx - t.x);
+      return __tfaiDone(e, t, "fortify", "seek-slot", plan.reason, base, {
+        throttle: approachDistance > 8 ? 0.82 : 0.18,
+        steer: __tfaiSteer(t, desired),
+        fire: false,
+      });
+    }
+  }
   if (actual.valid && actual.wall) {
     const value = __tfaiFortifyValue(e, t, __tfaiWallGeometry(e, actual.wall));
     if (value >= 62 && __tfaiReady(t)) {
@@ -548,7 +834,18 @@ function __tfaiFortify(e, t, base) {
 
 function __tfaiPuppet(e, t, base) {
   const plan = __tfaiActivePlan(t);
-  if (!plan || (plan.mode !== "puppet" && plan.mode !== "upgradeTurret")) {
+  const carryFallback =
+    plan?.mode === "carry" &&
+    plan.carriedKind === "puppet" &&
+    (He(e, t) ||
+      base.fire ||
+      __tfaiVisibleHostiles(e, t).some(
+        (enemy) => Math.hypot(enemy.x - t.x, enemy.y - t.y) < 170,
+      ));
+  if (
+    !plan ||
+    (plan.mode !== "puppet" && plan.mode !== "upgradeTurret" && !carryFallback)
+  ) {
     return __tfaiDone(e, t, "puppet", "hold", "plan-defers-item", base, {
       fire: false,
     });
@@ -573,8 +870,8 @@ function __tfaiPuppet(e, t, base) {
       });
     }
   }
-  if (plan.mode === "puppet" && __tfaiReady(t)) {
-    return __tfaiDone(e, t, "puppet", "deploy", "push-with-puppet", base, {
+  if ((plan.mode === "puppet" || carryFallback) && __tfaiReady(t)) {
+    return __tfaiDone(e, t, "puppet", "deploy", carryFallback ? "fallback-secondary-site" : "push-with-puppet", base, {
       fire: true,
     });
   }
@@ -689,7 +986,7 @@ function __tfaiPreviewTurret(e, t, heading) {
   return null;
 }
 
-function __tfaiTurretSpotScore(e, t, spot) {
+function __tfaiTurretSpotScore(e, t, spot, role = null) {
   if (!spot) return -Infinity;
   let walls = 0;
   for (const radius of [lt + 13, lt + 28]) {
@@ -731,17 +1028,40 @@ function __tfaiTurretSpotScore(e, t, spot) {
     const distance = Math.hypot(turret.x - spot.x, turret.y - spot.y);
     if (distance > lt * 2 + 4 && distance < 145) cluster = 6;
   }
-  return cover + coverage + projection + tooForward + cluster;
+  const state = __tfaiAssessGameState(e, t);
+  const turretRole =
+    role ||
+    (state.posture === "develop" || state.posture === "recover"
+      ? "growth"
+      : "combat");
+  let roleScore = 0;
+  if (turretRole === "growth") {
+    roleScore += nearest > 235 ? 18 : nearest < 165 ? -24 : 0;
+    if (
+      enemies.some(
+        (enemy) =>
+          Math.hypot(enemy.x - spot.x, enemy.y - spot.y) < 300 &&
+          pt(e.maze, spot.x, spot.y, enemy.x, enemy.y),
+      )
+    ) {
+      roleScore -= 15;
+    }
+    if (state.coveredByOwnZone) roleScore += 7;
+  } else {
+    roleScore += nearest > 105 && nearest < 390 ? 12 : 0;
+    if (visible > 0) roleScore += 6;
+  }
+  return cover + coverage + projection + tooForward + cluster + roleScore;
 }
 
-function __tfaiChooseTurretHeading(e, t) {
+function __tfaiChooseTurretHeading(e, t, role = null) {
   let best = null;
   const samples = 24;
   for (let index = 0; index <= samples; index += 1) {
     const turn = (index / samples) * Math.PI * 2;
     const heading = t.angle + turn;
     const spot = __tfaiPreviewTurret(e, t, heading);
-    const raw = __tfaiTurretSpotScore(e, t, spot);
+    const raw = __tfaiTurretSpotScore(e, t, spot, role);
     if (!Number.isFinite(raw)) continue;
     const total = raw - Math.abs(__tfaiAngleDelta(heading, t.angle)) * 1.7;
     if (!best || total > best.total) {
@@ -753,26 +1073,52 @@ function __tfaiChooseTurretHeading(e, t) {
 
 function __tfaiTurret(e, t, base) {
   const plan = __tfaiActivePlan(t);
-  if (!plan || plan.mode !== "turret") {
+  const carryFallback =
+    plan?.mode === "carry" &&
+    plan.carriedKind === "turret" &&
+    (He(e, t) ||
+      base.fire ||
+      e.time - plan.createdAt >= 2.6 ||
+      e.crates.some(
+        (crate) =>
+          !crate.taken &&
+          crate.fall <= 0 &&
+          crate.weapon !== "turret" &&
+          (__tfaiCratePriority[crate.weapon] ?? 0) >= 20 &&
+          Math.hypot(crate.x - t.x, crate.y - t.y) < 175,
+      ));
+  if (!plan || (plan.mode !== "turret" && !carryFallback)) {
     return __tfaiDone(e, t, "turret", "hold", "plan-defers-item", base, {
       fire: false,
     });
   }
   const profile = __tfaiProfile(t);
+  const role = plan.turretRole ?? null;
+  const arrivingBaseTurret = new Set([
+    "arrive-base-turret",
+    "release-before-replacement",
+    "carry-deadline-drop",
+    "fallback-secondary-site",
+  ]).has(plan.reason);
   const currentSpot = __tfaiPreviewTurret(e, t, t.angle);
-  const currentRaw = __tfaiTurretSpotScore(e, t, currentSpot);
+  const currentRaw = __tfaiTurretSpotScore(e, t, currentSpot, role);
   const ready = __tfaiReady(t);
-  const danger = He(e, t);
+  const immediateDanger = He(e, t);
+  const areaDanger = __tfaiCurrentHazardRisk(e, t);
+  const danger = immediateDanger || areaDanger > 0;
   if (
     ready &&
     currentSpot &&
-    (currentRaw >= 18 || (currentRaw >= -3 && base.fire && danger))
+    (arrivingBaseTurret ||
+      currentRaw >= 18 ||
+      (currentRaw >= -3 && base.fire && danger) ||
+      (carryFallback && currentRaw >= -14))
   ) {
     return __tfaiDone(e, t, "turret", "place", "corner-and-coverage", base, {
       fire: true,
     });
   }
-  const choice = __tfaiChooseTurretHeading(e, t);
+  const choice = __tfaiChooseTurretHeading(e, t, role);
   if (
     profile.turretReposition &&
     choice &&
@@ -1040,6 +1386,32 @@ function __tfaiResourceHead(t) {
   return t.utilityQueue[0] ?? (ve(t.weapon) ? t.weapon : null);
 }
 
+function __tfaiPreviewClicks(t, count = 3) {
+  const preview = [];
+  const queue = [...t.utilityQueue];
+  let weapon = t.weapon;
+  let ammo = t.ammo;
+  for (let index = 0; index < count; index += 1) {
+    let kind;
+    let source;
+    if (queue.length > 0) {
+      kind = queue.shift();
+      source = "queue";
+    } else if (ve(weapon) && ammo > 0) {
+      kind = weapon;
+      source = "weapon";
+      weapon = "shell";
+      ammo = -1;
+    } else {
+      kind = weapon === "split" && ammo === 0 ? "detonate-split" : weapon;
+      source = "weapon";
+      if (!ve(kind)) ammo = Math.max(-1, ammo - (ammo > 0 ? 1 : 0));
+    }
+    preview.push({ click: index + 1, kind, source, queueAfter: queue.length });
+  }
+  return preview;
+}
+
 function __tfaiNearestHostile(e, t) {
   let best = null;
   let distance = Infinity;
@@ -1088,6 +1460,13 @@ function __tfaiPlanValid(e, t, plan) {
   if (!plan) return false;
   if (plan.sourceKind && __tfaiResourceHead(t) !== plan.sourceKind) return false;
   if (
+    plan.mode === "carry" &&
+    plan.goal &&
+    Math.hypot(plan.goal.x - t.x, plan.goal.y - t.y) <= 22
+  ) {
+    return false;
+  }
+  if (
     plan.mode === "loot" &&
     !e.crates.some(
       (crate) => crate.id === plan.crateId && !crate.taken && crate.fall <= 0,
@@ -1103,13 +1482,373 @@ function __tfaiPlanValid(e, t, plan) {
     const turret = e.turrets.find(
       (candidate) => candidate.id === plan.targetTurretId && !candidate.dead,
     );
-    if (!turret || turret.weapon === plan.sourceKind) return false;
+    if (!turret) return false;
+    if (plan.mode === "upgradeTurret" && turret.weapon === plan.sourceKind) return false;
   }
-  if (plan.wall && !Pe(e.maze, plan.wall)) return false;
+  if (plan.wall) {
+    if (plan.mode === "fortify") {
+      if (!Qn(e.maze, plan.wall) || Pe(e.maze, plan.wall)) return false;
+    } else if (!Pe(e.maze, plan.wall)) {
+      return false;
+    }
+  }
   return true;
 }
 
+function __tfaiTurretPower(turret) {
+  if (turret.weapon === "shell") return 12;
+  if (turret.weapon === "puppet" || turret.weapon === "gatling" || turret.weapon === "freeze" || turret.weapon === "trueDamage") {
+    return 26;
+  }
+  return 20;
+}
+
+function __tfaiAssessGameState(e, t) {
+  const enemies = __tfaiHostiles(e, t);
+  const ownTurrets = __tfaiOwnTurrets(e, t);
+  const enemyTurrets = __tfaiHostileTurrets(e, t);
+  const ownPuppets = (e.puppets ?? []).filter(
+    (puppet) => !puppet.dead && __tfaiOwnedBy(e, t, puppet.owner),
+  );
+  const enemyPuppets = (e.puppets ?? []).filter(
+    (puppet) => !puppet.dead && !__tfaiOwnedBy(e, t, puppet.owner),
+  );
+  let ownPower = t.shield * 22;
+  ownPower += ownTurrets.reduce((sum, turret) => sum + __tfaiTurretPower(turret), 0);
+  ownPower += ownPuppets.length * 12;
+  let enemyPower = 0;
+  for (const enemy of enemies) {
+    enemyPower += Math.max(0, enemy.shield) * 17;
+  }
+  enemyPower += enemyTurrets.reduce((sum, turret) => sum + __tfaiTurretPower(turret), 0);
+  enemyPower += enemyPuppets.length * 11;
+
+  let coveredByOwnZone = false;
+  let enemiesInOwnZones = 0;
+  for (const enemy of enemies) {
+    if (
+      ownTurrets.some((turret) => {
+        const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+        return (
+          Math.hypot(enemy.x - turret.x, enemy.y - turret.y) <=
+          Xc(e.maze, age, e.turretRangeGrowthRate) * 0.92
+        );
+      }) ||
+      ownPuppets.some((puppet) => Math.hypot(enemy.x - puppet.x, enemy.y - puppet.y) <= 115)
+    ) {
+      enemiesInOwnZones += 1;
+    }
+  }
+  for (const turret of ownTurrets) {
+    const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+    if (
+      Math.hypot(t.x - turret.x, t.y - turret.y) <=
+      Xc(e.maze, age, e.turretRangeGrowthRate)
+    ) {
+      coveredByOwnZone = true;
+    }
+  }
+  if (
+    ownPuppets.some(
+      (puppet) => Math.hypot(t.x - puppet.x, t.y - puppet.y) <= 125,
+    )
+  ) {
+    coveredByOwnZone = true;
+  }
+  const edge = ownPower - enemyPower;
+  const posture =
+    t.shield <= 0 && edge < 8
+      ? "recover"
+      : edge <= -12 || (ownTurrets.length === 0 && ownPuppets.length === 0 && t.shield <= 1)
+        ? "develop"
+        : edge >= 14 || enemiesInOwnZones > 0
+          ? "pressure"
+          : "trade";
+  return {
+    ownPower,
+    enemyPower,
+    edge,
+    posture,
+    ownTurrets,
+    ownPuppets,
+    coveredByOwnZone,
+    enemiesInOwnZones,
+  };
+}
+
+function __tfaiTurretRoleScore(e, t, turret, action, state) {
+  const enemies = __tfaiHostiles(e, t);
+  const nearest = enemies.reduce(
+    (best, enemy) =>
+      Math.min(best, Math.hypot(enemy.x - turret.x, enemy.y - turret.y)),
+    Infinity,
+  );
+  const exposed = enemies.some(
+    (enemy) =>
+      Math.hypot(enemy.x - turret.x, enemy.y - turret.y) < 260 &&
+      pt(e.maze, enemy.x, enemy.y, turret.x, turret.y),
+  );
+  if (__tfaiGrowthTurretActions.has(action) || action === "puppet") {
+    let score = 0;
+    if (nearest > 240) score += 16;
+    else if (nearest < 150) score -= 22;
+    if (!exposed) score += 11;
+    else score -= 15;
+    if (state.posture === "develop" || state.posture === "recover") score += 7;
+    return score;
+  }
+  if (__tfaiCombatTurretActions.has(action)) {
+    let score = 0;
+    if (nearest < 310) score += 12;
+    if (nearest < 125) score -= 10;
+    if (exposed) score += 8;
+    if (state.posture === "pressure" || state.posture === "trade") score += 7;
+    return score;
+  }
+  return 0;
+}
+
+function __tfaiAssessLocalCombat(e, t, gameState = __tfaiAssessGameState(e, t)) {
+  const radius = 310;
+  const enemies = __tfaiHostiles(e, t).filter(
+    (enemy) => Math.hypot(enemy.x - t.x, enemy.y - t.y) <= radius,
+  );
+  const hostileTurrets = __tfaiHostileTurrets(e, t);
+  const threateningTurrets = hostileTurrets.filter((turret) => {
+    const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+    return (
+      Math.hypot(t.x - turret.x, t.y - turret.y) <=
+        Xc(e.maze, age, e.turretRangeGrowthRate) * 0.95 ||
+      (turret.weapon === "freeze" || turret.weapon === "frost") &&
+        Math.hypot(t.x - turret.x, t.y - turret.y) <=
+          Xc(e.maze, age, e.turretRangeGrowthRate)
+    );
+  });
+  const enemyPuppets = (e.puppets ?? []).filter(
+    (puppet) =>
+      !puppet.dead &&
+      !__tfaiOwnedBy(e, t, puppet.owner) &&
+      Math.hypot(puppet.x - t.x, puppet.y - t.y) <= radius,
+  );
+  const ownSupport =
+    gameState.ownTurrets.reduce((sum, turret) => {
+      const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+      return (
+        sum +
+        (Math.hypot(t.x - turret.x, t.y - turret.y) <=
+        Xc(e.maze, age, e.turretRangeGrowthRate)
+          ? __tfaiTurretPower(turret) * 0.72
+          : 0)
+      );
+    }, 0) +
+    gameState.ownPuppets.filter(
+      (puppet) => Math.hypot(t.x - puppet.x, t.y - puppet.y) <= 155,
+    ).length *
+      9;
+  const escapeCards = t.utilityQueue.filter((item) =>
+    ["blink", "sprint", "smoke", "invisibility", "freeze"].includes(item),
+  ).length;
+  const areaRisk = __tfaiCurrentHazardRisk(e, t);
+  let ownScore =
+    24 +
+    t.shield * 22 +
+    ownSupport +
+    Math.min(2, escapeCards) * 9 +
+    (gameState.coveredByOwnZone ? 9 : 0);
+  let enemyScore =
+    enemies.length * 23 +
+    enemies.reduce((sum, enemy) => sum + enemy.shield * 12, 0) +
+    threateningTurrets.length * 27 +
+    enemyPuppets.length * 5 +
+    (areaRisk > 0 ? 24 : 0);
+  const exposedPuppets = enemyPuppets.filter(
+    (puppet) =>
+      !hostileTurrets.some(
+        (turret) => Math.hypot(puppet.x - turret.x, puppet.y - turret.y) < 145,
+      ),
+  );
+  const protectedPuppets = enemyPuppets.length - exposedPuppets.length;
+  const delta = ownScore - enemyScore;
+  const verdict =
+    threateningTurrets.length > 0 && t.shield <= 1 && ownScore < enemyScore + 20
+      ? "avoid"
+      : delta >= 10
+        ? "favorable"
+        : delta >= -12
+          ? "contested"
+          : "unfavorable";
+  return {
+    verdict,
+    ownScore,
+    enemyScore,
+    delta,
+    enemies,
+    threateningTurrets,
+    enemyPuppets,
+    exposedPuppets,
+    protectedPuppets,
+    areaRisk,
+  };
+}
+
+function __tfaiSafeDevelopCell(e, t) {
+  const enemies = __tfaiHostiles(e, t);
+  const hostileTurrets = __tfaiHostileTurrets(e, t);
+  const hazards = __tfaiCollectHazards(e, t);
+  let best = null;
+  let bestScore = -Infinity;
+  for (let row = 0; row < e.maze.rows; row += 1) {
+    for (let col = 0; col < e.maze.cols; col += 1) {
+      const point = mt(e.maze, col, row);
+      if (B(e.maze, point.x, point.y, U + 6)) continue;
+      let nearest = 520;
+      for (const enemy of enemies) {
+        nearest = Math.min(nearest, Math.hypot(enemy.x - point.x, enemy.y - point.y));
+      }
+      let safety = nearest;
+      for (const turret of hostileTurrets) {
+        const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+        const range = Xc(e.maze, age, e.turretRangeGrowthRate);
+        const distance = Math.hypot(point.x - turret.x, point.y - turret.y);
+        if (distance < range + 45) safety -= (range + 45 - distance) * 1.2;
+      }
+      if (__tfaiHazardsPresent(hazards)) {
+        safety -= __tfaiHazardRiskAt(e, t, hazards, point.x, point.y, 0) * 0.18;
+      }
+      safety -= Math.hypot(point.x - t.x, point.y - t.y) * 0.035;
+      if (safety > bestScore) {
+        bestScore = safety;
+        best = point;
+      }
+    }
+  }
+  return best;
+}
+
+function __tfaiDeployPrimaryGoal(e, t, kind) {
+  const gameState = __tfaiAssessGameState(e, t);
+  const secondTurret = kind === "turret" && t.ammo === 1;
+  if (
+    kind === "puppet" ||
+    (!secondTurret && (gameState.posture === "develop" || gameState.posture === "recover"))
+  ) {
+    return __tfaiSafeDevelopCell(e, t);
+  }
+  const enemies = __tfaiHostiles(e, t);
+  let best = null;
+  let bestScore = -Infinity;
+  for (let row = 0; row < e.maze.rows; row += 1) {
+    for (let col = 0; col < e.maze.cols; col += 1) {
+      const point = mt(e.maze, col, row);
+      if (B(e.maze, point.x, point.y, U + 6)) continue;
+      let nearest = Infinity;
+      let covered = 0;
+      for (const enemy of enemies) {
+        const distance = Math.hypot(point.x - enemy.x, point.y - enemy.y);
+        nearest = Math.min(nearest, distance);
+        if (distance < 390 && pt(e.maze, point.x, point.y, enemy.x, enemy.y)) covered += 1;
+      }
+      const score =
+        covered * 17 +
+        (nearest > 115 && nearest < 350 ? 16 : nearest < 105 ? -25 : 0) -
+        Math.hypot(point.x - t.x, point.y - t.y) * 0.045 -
+        (secondTurret &&
+        __tfaiOwnTurrets(e, t).some(
+          (turret) => Math.hypot(point.x - turret.x, point.y - turret.y) < 92,
+        )
+          ? 60
+          : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = point;
+      }
+    }
+  }
+  return best;
+}
+
+function __tfaiRemoteCoversExit(e, t, cell) {
+  const point = mt(e.maze, cell % e.maze.cols, Math.floor(cell / e.maze.cols));
+  for (const turret of __tfaiOwnTurrets(e, t)) {
+    const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+    if (
+      Math.hypot(point.x - turret.x, point.y - turret.y) <=
+      Xc(e.maze, age, e.turretRangeGrowthRate) * 0.95
+    ) {
+      return true;
+    }
+  }
+  return (e.puppets ?? []).some(
+    (puppet) =>
+      !puppet.dead &&
+      __tfaiOwnedBy(e, t, puppet.owner) &&
+      Math.hypot(point.x - puppet.x, point.y - puppet.y) <= 115,
+  );
+}
+
+function __tfaiContainmentOpportunity(e, t) {
+  for (const enemy of e.tanks.filter((tank) => tank.alive && be(e, t, tank))) {
+    const cell = En(e, enemy.x, enemy.y);
+    const exits = Oi(e, cell);
+    if (exits.length === 1) {
+      const point = mt(e.maze, exits[0] % e.maze.cols, Math.floor(exits[0] / e.maze.cols));
+      return { goal: point, enemySlot: enemy.slot, exits: 1 };
+    }
+    if (exits.length === 2) {
+      for (const exit of exits) {
+        if (!__tfaiRemoteCoversExit(e, t, exit)) continue;
+        const other = exits.find((candidate) => candidate !== exit);
+        const point = mt(e.maze, other % e.maze.cols, Math.floor(other / e.maze.cols));
+        return { goal: point, enemySlot: enemy.slot, exits: 2, coveredExit: exit };
+      }
+    }
+  }
+  return null;
+}
+
+function __tfaiContainmentTarget(e, t, maxDistance) {
+  let best = null;
+  for (const enemy of e.tanks.filter((tank) => tank.alive && be(e, t, tank))) {
+    const cell = En(e, enemy.x, enemy.y);
+    const exits = Oi(e, cell);
+    if (exits.length < 1 || exits.length > 2) continue;
+    const col = cell % e.maze.cols;
+    const row = Math.floor(cell / e.maze.cols);
+    for (const neighbor of exits) {
+      const ncol = neighbor % e.maze.cols;
+      const nrow = Math.floor(neighbor / e.maze.cols);
+      let wall;
+      if (ncol === col + 1) wall = { orientation: 0, x: col + 1, y: row };
+      else if (ncol === col - 1) wall = { orientation: 0, x: col, y: row };
+      else if (nrow === row + 1) wall = { orientation: 1, x: col, y: row + 1 };
+      else if (nrow === row - 1) wall = { orientation: 1, x: col, y: row };
+      else continue;
+      if (!Qn(e.maze, wall) || Pe(e.maze, wall)) continue;
+      const approach = mt(e.maze, ncol, nrow);
+      const distance = Math.hypot(approach.x - t.x, approach.y - t.y);
+      if (distance > maxDistance || B(e.maze, approach.x, approach.y, U + 2)) continue;
+      const value =
+        (exits.length === 1 ? 138 : 94) +
+        (enemy.shield <= 0 ? 12 : 0) -
+        distance * 0.055 +
+        (enemy.frozen > 0.12 ? 16 : 0);
+      if (!best || value > best.value) {
+        best = {
+          wall,
+          approach,
+          distance,
+          value,
+          enemySlot: enemy.slot,
+          exits: exits.length,
+        };
+      }
+    }
+  }
+  return best;
+}
+
 function __tfaiLootOpportunity(e, t) {
+  const gameState = __tfaiAssessGameState(e, t);
   let best = null;
   let bestScore = -Infinity;
   for (const crate of e.crates) {
@@ -1117,6 +1856,7 @@ function __tfaiLootOpportunity(e, t) {
     if (crate.weapon === "shield" && t.shield >= 5) continue;
     const currentWeight = Ja[t.weapon] ?? 0;
     const crateWeight = Ja[crate.weapon] ?? 2;
+    const strategicValue = __tfaiCratePriority[crate.weapon] ?? 12;
     if (
       crate.weapon !== "shield" &&
       crateWeight < currentWeight &&
@@ -1127,26 +1867,57 @@ function __tfaiLootOpportunity(e, t) {
     const distance = Math.hypot(crate.x - t.x, crate.y - t.y);
     const ownSpeed = Math.max(70, Math.abs(t.speed) + 95);
     let enemyDistance = Infinity;
+    let racer = null;
     for (const enemy of __tfaiHostiles(e, t)) {
-      enemyDistance = Math.min(
-        enemyDistance,
-        Math.hypot(enemy.x - crate.x, enemy.y - crate.y),
-      );
+      const candidateDistance = Math.hypot(enemy.x - crate.x, enemy.y - crate.y);
+      if (candidateDistance < enemyDistance) {
+        enemyDistance = candidateDistance;
+        racer = enemy;
+      }
     }
     const advantage = enemyDistance - distance;
+    const ownEta = distance / ownSpeed;
+    const enemyEta = enemyDistance / Math.max(70, Math.abs(racer?.speed ?? 0) + 108);
+    const raceGap = enemyEta - ownEta;
+    const contest = Math.abs(raceGap) <= 0.22 && Number.isFinite(enemyEta);
+    const tooSlow = raceGap < -0.28;
     let score =
-      35 +
-      crateWeight * 2.25 -
-      distance * 0.075 +
-      Math.min(18, Math.max(-18, advantage * 0.18));
-    if (crate.weapon === "shield") score += 14;
+      29 +
+      strategicValue * 1.8 -
+      distance * 0.082 +
+      Math.min(18, Math.max(-18, raceGap * 12));
+    let decision = "combat";
+    if (crate.weapon === "shield") {
+      score += t.shield <= 1 ? 35 : t.shield >= 3 ? -10 : 18;
+      decision = "recover";
+    }
+    if (crate.weapon === "turret") {
+      score += gameState.ownTurrets.length === 0 ? 24 : 3;
+      decision = "develop";
+    }
+    if (crate.weapon === "puppet") {
+      score += gameState.ownPuppets.length === 0 ? 20 : 4;
+      decision = "develop";
+    }
+    if (["frost", "sprint", "smoke", "invisibility"].includes(crate.weapon)) {
+      if (gameState.posture === "develop" || gameState.posture === "recover") score += 9;
+      decision = "develop";
+    }
+    if (["freeze", "electricArc", "trueDamage", "firePool", "gatling", "laser"].includes(crate.weapon)) {
+      if (gameState.posture === "pressure" || gameState.posture === "trade") score += 9;
+      decision = "combat";
+    }
+    if (typeof crate.expire === "number" && crate.expire <= 5) score += 22;
     if (t.weapon === "shell") score += 10;
     if (t.utilityQueue.length > 0) score += 4;
     if (pt(e.maze, t.x, t.y, crate.x, crate.y)) score += 5;
     if (advantage < -34) score -= 18;
+    if (tooSlow) score -= 30;
+    if (contest) score += t.shield > 0 ? 8 : 3;
     const favorable =
       (crate.weapon === "shield" || crateWeight >= currentWeight || t.weapon === "shell") &&
-      (advantage > -18 || crate.weapon === "shield") &&
+      !tooSlow &&
+      (raceGap > -0.18 || crate.weapon === "shield") &&
       distance < 520;
     if (score > bestScore) {
       bestScore = score;
@@ -1160,7 +1931,14 @@ function __tfaiLootOpportunity(e, t) {
         y: crate.y,
         distance,
         favorable,
-        eta: distance / ownSpeed,
+        eta: ownEta,
+        enemyEta,
+        raceGap,
+        contest,
+        tooSlow,
+        racerSlot: racer?.slot ?? -1,
+        crateValue: strategicValue,
+        decision,
       };
     }
   }
@@ -1173,9 +1951,14 @@ function __tfaiCollectOpportunities(e, t) {
   const visible = __tfaiVisibleHostiles(e, t);
   const nearestInfo = __tfaiNearestHostile(e, t);
   const nearestDistance = nearestInfo?.distance ?? Infinity;
-  const danger = He(e, t);
+  const immediateDanger = He(e, t);
+  const areaDanger = __tfaiCurrentHazardRisk(e, t);
+  const danger = immediateDanger || areaDanger > 0;
   const aimedThreat = visible.some((enemy) => __tfaiEnemyAimingAt(enemy, t));
   const resource = __tfaiResourceHead(t);
+  const gameState = __tfaiAssessGameState(e, t);
+  const localCombat = __tfaiAssessLocalCombat(e, t, gameState);
+  const lootOpportunity = __tfaiLootOpportunity(e, t);
 
   if (
     danger ||
@@ -1185,7 +1968,25 @@ function __tfaiCollectOpportunities(e, t) {
       mode: "survive",
       score: 112 + (danger ? 18 : 0) - Math.min(22, nearestDistance * 0.08),
       priority: 100,
-      reason: danger ? "incoming-fire" : "close-aimed-threat",
+      reason: areaDanger > 0
+        ? "area-weapon-threat"
+        : immediateDanger
+          ? "incoming-fire"
+          : "close-aimed-threat",
+      targetSlot: nearestInfo?.enemy.slot ?? -1,
+    });
+  }
+  if (
+    __tfaiActivePlan(t)?.mode === "siegeTurret" &&
+    (danger || nearestDistance < 155 || localCombat.verdict === "avoid")
+  ) {
+    const retreatGoal = __tfaiSafeDevelopCell(e, t);
+    opportunities.push({
+      mode: "retreat",
+      goal: retreatGoal,
+      score: 132,
+      priority: 99,
+      reason: "interrupt-siege-and-escape",
       targetSlot: nearestInfo?.enemy.slot ?? -1,
     });
   }
@@ -1196,7 +1997,7 @@ function __tfaiCollectOpportunities(e, t) {
       (a, b) =>
         Math.hypot(a.x - t.x, a.y - t.y) - Math.hypot(b.x - t.x, b.y - t.y),
     )[0];
-  if (frozen && resource !== "fortify") {
+  if (frozen && resource !== "fortify" && localCombat.verdict !== "avoid") {
     opportunities.push({
       mode: "finish",
       score: 93 + Math.min(12, frozen.frozen * 8) - Math.hypot(frozen.x - t.x, frozen.y - t.y) * 0.018,
@@ -1213,8 +2014,10 @@ function __tfaiCollectOpportunities(e, t) {
       resource === "trueDamage")
       ? resource
       : null;
+  let upgradeCandidate = null;
   if (upgradeAction && upgradeAction !== "fortify") {
     const candidate = __tfaiUpgradeCandidate(e, t, upgradeAction);
+    upgradeCandidate = candidate;
     if (
       candidate &&
       candidate.distance <= profile.upgradeReach + 1 &&
@@ -1223,6 +2026,13 @@ function __tfaiCollectOpportunities(e, t) {
       const unsafe = danger || nearestDistance < (profile.name === "strengthened" ? 120 : 105);
       const overlapBonus = candidate.distance <= candidate.overlap ? 11 : 0;
       const supportBonus = candidate.turret.weapon === "shell" ? 0 : 7;
+      const roleScore = __tfaiTurretRoleScore(
+        e,
+        t,
+        candidate.turret,
+        upgradeAction,
+        gameState,
+      );
       opportunities.push({
         mode: "upgradeTurret",
         score:
@@ -1230,14 +2040,16 @@ function __tfaiCollectOpportunities(e, t) {
           overlapBonus +
           supportBonus -
           candidate.distance * 0.045 -
-          (unsafe ? 34 : 0),
-        priority: unsafe ? 38 : 91,
+          (unsafe ? 34 : 0) +
+          roleScore,
+        priority: unsafe || roleScore < -12 ? 38 : 91,
         reason: `${upgradeAction}-to-turret`,
         targetTurretId: candidate.turret.id,
         sourceKind: upgradeAction,
         targetSlot: -1,
         distance: candidate.distance,
         unsafe,
+        roleScore,
       });
     }
   }
@@ -1296,9 +2108,11 @@ function __tfaiCollectOpportunities(e, t) {
 
   if (resource === "fortify") {
     const actual = Sa(e, t, "fortify");
+    let added = false;
     if (actual.valid && actual.wall) {
       const value = __tfaiFortifyValue(e, t, __tfaiWallGeometry(e, actual.wall));
       if (value >= 62) {
+        added = true;
         opportunities.push({
           mode: "fortify",
           score: 52 + value * 0.42 + (danger ? 24 : 0),
@@ -1309,21 +2123,62 @@ function __tfaiCollectOpportunities(e, t) {
         });
       }
     }
+    if (!added) {
+      const contain = __tfaiContainmentTarget(
+        e,
+        t,
+        profile.name === "strengthened" ? 170 : profile.wallReach,
+      );
+      if (contain) {
+        opportunities.push({
+          mode: "fortify",
+          score:
+            54 +
+            contain.value * 0.42 -
+            contain.distance * 0.05 +
+            (contain.exits === 1 ? 8 : 0),
+          priority: contain.exits === 1 ? 91 : 84,
+          reason:
+            contain.exits === 1
+              ? "seal-last-enemy-exit"
+              : "compress-cornered-enemy",
+          wall: contain.wall,
+          approach: contain.approach,
+          sourceKind: "fortify",
+          targetSlot: contain.enemySlot,
+        });
+      }
+    }
   }
 
   if (resource === "puppet") {
-    opportunities.push({
-      mode: "puppet",
-      score:
-        52 +
-        (visible.length ? 9 : 0) +
-        (nearestDistance < 430 ? 6 : 0) -
-        (danger ? 12 : 0),
-      priority: danger ? 72 : 80,
-      reason: visible.length ? "screen-the-fight" : "build-forward-pressure",
-      sourceKind: "puppet",
-      targetSlot: nearestInfo?.enemy.slot ?? -1,
-    });
+    const goal = __tfaiDeployPrimaryGoal(e, t, "puppet");
+    const carry = goal && Math.hypot(goal.x - t.x, goal.y - t.y) > 58;
+    if (carry && !danger && nearestDistance > 155 && !upgradeCandidate) {
+      opportunities.push({
+        mode: "carry",
+        carriedKind: "puppet",
+        goal,
+        score: 79,
+        priority: 85,
+        reason: "carry-puppet-to-development-site",
+        sourceKind: "puppet",
+        targetSlot: -1,
+      });
+    } else {
+      opportunities.push({
+        mode: "puppet",
+        score:
+          52 +
+          (visible.length ? 9 : 0) +
+          (nearestDistance < 430 ? 6 : 0) -
+          (danger ? 12 : 0),
+        priority: danger ? 72 : 80,
+        reason: visible.length ? "screen-the-fight" : "build-forward-pressure",
+        sourceKind: "puppet",
+        targetSlot: nearestInfo?.enemy.slot ?? -1,
+      });
+    }
   }
 
   if (
@@ -1331,13 +2186,83 @@ function __tfaiCollectOpportunities(e, t) {
     t.ammo > 0 &&
     t.utilityQueue.length === 0
   ) {
+    const turretRole =
+      gameState.posture === "develop" || gameState.posture === "recover"
+        ? "growth"
+        : "combat";
     const current = __tfaiPreviewTurret(e, t, t.angle);
-    const currentScore = __tfaiTurretSpotScore(e, t, current);
-    const choice = __tfaiChooseTurretHeading(e, t);
+    const currentScore = __tfaiTurretSpotScore(e, t, current, turretRole);
+    const choice = __tfaiChooseTurretHeading(e, t, turretRole);
     const shouldConsider =
       currentScore >= 18 ||
       (profile.turretReposition && choice && choice.raw > 5);
-    if (shouldConsider) {
+    const primaryGoal = __tfaiDeployPrimaryGoal(e, t, "turret");
+    const carryPlan = __tfaiActivePlan(t);
+    const carryAge =
+      carryPlan?.mode === "carry" && carryPlan.carriedKind === "turret"
+        ? e.time - carryPlan.createdAt
+        : 0;
+    const replacementNear = e.crates.some(
+      (crate) =>
+        !crate.taken &&
+        crate.fall <= 0 &&
+        crate.weapon !== "turret" &&
+        (__tfaiCratePriority[crate.weapon] ?? 0) >= 20 &&
+        Math.hypot(crate.x - t.x, crate.y - t.y) < 175,
+    );
+    const forcedDrop =
+      current &&
+      (carryAge >= 2.6 || replacementNear || danger || nearestDistance < 170);
+    const needsTravel =
+      primaryGoal &&
+      Math.hypot(primaryGoal.x - t.x, primaryGoal.y - t.y) > 42 &&
+      !danger &&
+      nearestDistance > 160;
+    if (forcedDrop) {
+      opportunities.push({
+        mode: "turret",
+        score: 100,
+        priority: 98,
+        reason: replacementNear
+          ? "release-before-replacement"
+          : carryAge >= 2.6
+            ? "carry-deadline-drop"
+            : "fallback-secondary-site",
+        sourceKind: "turret",
+        turretRole,
+        targetSlot: -1,
+        heading: t.angle,
+        spotScore: currentScore,
+      });
+    } else if (needsTravel) {
+      opportunities.push({
+        mode: "carry",
+        carriedKind: "turret",
+        turretRole,
+        goal: primaryGoal,
+        score: 79,
+        priority: 85,
+        reason: `carry-turret-to-${turretRole}-site`,
+        sourceKind: "turret",
+        targetSlot: -1,
+      });
+    } else if (
+      primaryGoal &&
+      Math.hypot(primaryGoal.x - t.x, primaryGoal.y - t.y) <= 42 &&
+      current
+    ) {
+      opportunities.push({
+        mode: "turret",
+        score: 94,
+        priority: 96,
+        reason: "arrive-base-turret",
+        sourceKind: "turret",
+        turretRole,
+        targetSlot: -1,
+        heading: t.angle,
+        spotScore: currentScore,
+      });
+    } else if (shouldConsider) {
       const targetHeading =
         profile.turretReposition && choice && choice.raw > currentScore + 4
           ? choice.heading
@@ -1349,11 +2274,43 @@ function __tfaiCollectOpportunities(e, t) {
         priority: currentScore >= 18 ? 84 : 78,
         reason: currentScore >= 18 ? "current-spot-ready" : "move-to-better-cover",
         sourceKind: "turret",
+        turretRole,
         targetSlot: -1,
         heading: targetHeading,
         spotScore,
       });
     }
+  }
+
+  if (
+    __tfaiSiegeWeapons.has(t.weapon) &&
+    t.utilityQueue.length === 0 &&
+    __tfaiHostileTurrets(e, t).length > 0 &&
+    !danger &&
+    nearestDistance > 175 &&
+    localCombat.verdict !== "avoid" &&
+    localCombat.verdict !== "unfavorable" &&
+    !(
+      lootOpportunity?.favorable &&
+      !lootOpportunity.tooSlow &&
+      lootOpportunity.crateValue >= 20
+    )
+  ) {
+    const target = __tfaiHostileTurrets(e, t)
+      .slice()
+      .sort(
+        (a, b) =>
+          Math.hypot(a.x - t.x, a.y - t.y) - Math.hypot(b.x - t.x, b.y - t.y),
+      )[0];
+    opportunities.push({
+      mode: "siegeTurret",
+      targetTurretId: target.id,
+      targetSlot: -1,
+      sourceKind: t.weapon,
+      score: 104 + (target.weapon === "shell" ? 0 : 8),
+      priority: 93,
+      reason: "outrange-and-break-turret",
+    });
   }
 
   if (
@@ -1403,21 +2360,48 @@ function __tfaiCollectOpportunities(e, t) {
     const priorityTarget = pi(e, t) ?? nearestInfo?.enemy ?? visible[0];
     const targetDistance = Math.hypot(priorityTarget.x - t.x, priorityTarget.y - t.y);
     const lowShield = priorityTarget.shield <= 0;
+    const exposedShieldless =
+      lowShield &&
+      targetDistance < 340 &&
+      pt(e.maze, t.x, t.y, priorityTarget.x, priorityTarget.y) &&
+      localCombat.verdict === "favorable" &&
+      !__tfaiHostileTurrets(e, t).some((turret) => {
+        const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+        return (
+          Math.hypot(priorityTarget.x - turret.x, priorityTarget.y - turret.y) <=
+          Xc(e.maze, age, e.turretRangeGrowthRate)
+        );
+      }) &&
+      localCombat.verdict !== "avoid";
+    if (exposedShieldless) {
+      opportunities.push({
+        mode: "finish",
+        score: 104 - targetDistance * 0.022 + (t.shield > 0 ? 7 : 0),
+        priority: 98,
+        reason: "enemy-exposed-without-shield",
+        targetSlot: priorityTarget.slot,
+      });
+    }
     const outranged =
       t.weapon === "fragment" && targetDistance > 240
         ? true
         : t.weapon === "gatling" && targetDistance > 430;
     if (
       t.shield <= 0 &&
-      nearestDistance < 135 &&
-      aimedThreat &&
-      outranged
+      ((nearestDistance < 135 && aimedThreat && outranged) ||
+        localCombat.verdict === "unfavorable" ||
+        localCombat.verdict === "avoid")
     ) {
+      const avoidPenalty =
+        localCombat.verdict === "avoid" ? 26 : localCombat.verdict === "unfavorable" ? 15 : 0;
       opportunities.push({
         mode: "kite",
-        score: 68 + (135 - nearestDistance) * 0.14,
-        priority: 82,
-        reason: "bad-range-without-shield",
+        score: 68 + (135 - Math.min(135, nearestDistance)) * 0.14 + avoidPenalty,
+        priority: localCombat.verdict === "avoid" ? 92 : 82,
+        reason:
+          localCombat.verdict === "avoid"
+            ? "avoid-enemy-defended-zone"
+            : "bad-local-fight-without-shield",
         targetSlot: priorityTarget.slot,
         targetDistance,
       });
@@ -1429,16 +2413,67 @@ function __tfaiCollectOpportunities(e, t) {
         (lowShield ? 5 : 0) -
         targetDistance * 0.025 +
         (t.shield > 0 ? 4 : 0) -
-        (danger ? 20 : 0),
-      priority: danger ? 62 : 68,
-      reason: "favorable-fire-window",
+        (danger ? 20 : 0) +
+        (localCombat.verdict === "favorable"
+          ? 10
+          : localCombat.verdict === "contested"
+            ? -3
+            : localCombat.verdict === "unfavorable"
+              ? -22
+              : -36),
+      priority:
+        danger || localCombat.verdict === "avoid" || localCombat.verdict === "unfavorable"
+          ? 34
+          : localCombat.verdict === "favorable"
+            ? 74
+            : 68,
+      reason: `local-${localCombat.verdict}`,
       targetSlot: priorityTarget.slot,
       targetDistance,
     });
   }
+  const containment = __tfaiContainmentOpportunity(e, t);
+  if (
+    containment &&
+    localCombat.verdict !== "avoid" &&
+    !danger
+  ) {
+    opportunities.push({
+      mode: "contain",
+      goal: containment.goal,
+      enemySlot: containment.enemySlot,
+      exits: containment.exits,
+      score: containment.exits === 1 ? 112 : 105,
+      priority: containment.exits === 1 ? 97 : 95,
+      reason:
+        containment.exits === 1
+          ? "occupy-dead-end-exit"
+          : "pincer-two-controlled-exits",
+      targetSlot: containment.enemySlot,
+    });
+  }
 
-  const loot = __tfaiLootOpportunity(e, t);
+  const loot = lootOpportunity;
   if (loot) opportunities.push(loot);
+  if (
+    (gameState.posture === "develop" || gameState.posture === "recover") &&
+    localCombat.verdict !== "favorable" &&
+    (!loot || loot.score < 58)
+  ) {
+    const goal = __tfaiSafeDevelopCell(e, t);
+    if (goal) {
+      opportunities.push({
+        mode: "roam",
+        score: 63 + (gameState.posture === "recover" ? 7 : 0),
+        priority: 79,
+        reason: "roam-and-develop-away-from-pressure",
+        goal,
+        x: goal.x,
+        y: goal.y,
+        targetSlot: -1,
+      });
+    }
+  }
   opportunities.push({
     mode: "idle",
     score: 12,
@@ -1456,6 +2491,89 @@ function __tfaiPickByRules(opportunities) {
       if (a.priority !== b.priority) return b.priority - a.priority;
       return b.score - a.score;
     })[0];
+}
+
+function __tfaiTaskOf(opportunity) {
+  if (["finish", "siegeTurret", "contain", "engage", "trueDamage", "firePool", "demolition", "electricArc"].includes(opportunity.mode)) {
+    return "kill";
+  }
+  if (["loot", "roam", "carry", "turret", "puppet", "upgradeTurret", "fortify"].includes(opportunity.mode)) {
+    return "develop";
+  }
+  return "safety";
+}
+
+function __tfaiArbitrateTasks(e, t, opportunities) {
+  const safety = opportunities
+    .filter((item) => __tfaiTaskOf(item) === "safety" && item.priority >= 90)
+    .sort((a, b) => b.priority - a.priority)[0];
+  if (safety) {
+    return {
+      task: "safety",
+      pKill: 0,
+      pDevelop: 0,
+      reason: safety.reason,
+      pool: [safety],
+    };
+  }
+  const killItems = opportunities.filter((item) => __tfaiTaskOf(item) === "kill");
+  const developItems = opportunities.filter((item) => __tfaiTaskOf(item) === "develop");
+  const best = (items) => items.slice().sort((a, b) => b.score - a.score)[0];
+  const k = best(killItems);
+  const d = best(developItems);
+  const norm = (value) => __tfaiClamp(((value ?? 0) - 40) / 60, 0, 1);
+  let killScore = norm(k?.score);
+  let developScore = norm(d?.score);
+  let bonusKill = 0;
+  let bonusDevelop = 0;
+  const killReason = k?.reason ?? "no-kill-window";
+  const developReason = d?.reason ?? "no-development-action";
+  if (["enemy-exposed-without-shield", "frozen-window"].includes(k?.reason)) bonusKill += 0.4;
+  if (["pincer-two-controlled-exits", "occupy-dead-end-exit"].includes(k?.reason)) bonusKill += 0.36;
+  if (k?.mode === "siegeTurret") bonusKill += 0.27;
+  if (["firePool", "trueDamage"].includes(k?.mode)) bonusKill += 0.3;
+  if (["demolition", "electricArc"].includes(k?.mode)) bonusKill += 0.22;
+  if (k?.mode === "engage" && k?.reason === "local-favorable") bonusKill += 0.18;
+  if (d?.mode === "loot" && d.decision === "recover" && t.shield <= 1) bonusDevelop += 0.38;
+  if (d?.mode === "loot" && d.decision === "develop") bonusDevelop += 0.32;
+  if (d?.mode === "carry" && d.carriedKind === "turret") bonusDevelop += 0.24;
+  if (d?.mode === "roam" || d?.reason === "roam-and-develop-away-from-pressure") bonusDevelop += 0.06;
+  const current = __tfaiActivePlan(t);
+  const planState = __tfaiPlans.get(t);
+  const roundAge = Math.max(0, e.time - (planState?.roundStartedAt ?? e.time));
+  const livingEnemies = e.tanks.filter((tank) => tank.alive && be(e, t, tank)).length;
+  const decisiveKill =
+    ["enemy-exposed-without-shield", "frozen-window", "pincer-two-controlled-exits", "occupy-dead-end-exit"].includes(k?.reason) ||
+    k?.mode === "siegeTurret";
+  if (roundAge < 6 && !decisiveKill) bonusDevelop += 0.08;
+  if (livingEnemies <= 2 && t.shield > 0 && k) bonusKill += 0.08;
+  const state = __tfaiAssessGameState(e, t);
+  if (state.posture === "pressure" && k) bonusKill += 0.07;
+  const inertia =
+    current?.primaryTask === "kill"
+      ? 0.08
+      : current?.primaryTask === "develop"
+        ? -0.08
+        : 0;
+  const theta = 0.05;
+  const tau = 0.06;
+  const margin =
+    killScore + bonusKill - (developScore + bonusDevelop) - theta + inertia;
+  const pKill = 1 / (1 + Math.exp(-margin / tau));
+  const pDevelop = 1 - pKill;
+  const task = pKill >= 0.5 ? "kill" : "develop";
+  let pool = task === "kill" ? killItems : developItems;
+  if (!pool.length) pool = task === "kill" ? developItems : killItems;
+  return {
+    task: pool.length && __tfaiTaskOf(pool[0]) !== task ? __tfaiTaskOf(pool[0]) : task,
+    pKill,
+    pDevelop,
+    reason: task === "kill" ? killReason : developReason,
+    alternative: task === "kill" ? developReason : killReason,
+    bonusKill,
+    bonusDevelop,
+    pool,
+  };
 }
 
 function __tfaiLookaheadValue(e, t, opportunity, all, profile) {
@@ -1532,22 +2650,37 @@ function __tfaiLookaheadValue(e, t, opportunity, all, profile) {
 }
 
 function __tfaiChoosePlan(e, t, opportunities, profile) {
+  const arbitration = __tfaiArbitrateTasks(e, t, opportunities);
+  const pool = arbitration.pool.length ? arbitration.pool : opportunities;
+  let selected;
   if (profile.method === "rules") {
-    const selected = __tfaiPickByRules(opportunities);
-    return { ...selected, sequence: [selected.mode], method: "rules" };
-  }
-  if (profile.method === "utility") {
-    const selected = opportunities
+    selected = __tfaiPickByRules(pool);
+  } else if (profile.method === "utility") {
+    selected = pool
       .slice()
       .sort((a, b) => b.score - a.score)[0];
-    return { ...selected, sequence: [selected.mode], method: "utility" };
+  } else {
+    const ranked = pool
+      .map((opportunity) =>
+        __tfaiLookaheadValue(e, t, opportunity, pool, profile),
+      )
+      .sort((a, b) => b.score - a.score);
+    selected = ranked[0];
   }
-  const ranked = opportunities
-    .map((opportunity) =>
-      __tfaiLookaheadValue(e, t, opportunity, opportunities, profile),
-    )
-    .sort((a, b) => b.score - a.score);
-  return { ...ranked[0], method: "lookahead" };
+  return {
+    ...selected,
+    sequence: selected.sequence ?? [selected.mode],
+    method: profile.method,
+    primaryTask: arbitration.task,
+    confidence: {
+      kill: Math.round(arbitration.pKill * 1000) / 1000,
+      develop: Math.round(arbitration.pDevelop * 1000) / 1000,
+      reason: arbitration.reason,
+      alternative: arbitration.alternative,
+      bonusKill: arbitration.bonusKill,
+      bonusDevelop: arbitration.bonusDevelop,
+    },
+  };
 }
 
 function __tfaiRecordPlan(e, t, plan, profile, trigger) {
@@ -1603,6 +2736,23 @@ function __tfaiUpdatePlan(e, t) {
     state.lastAt = -Infinity;
     state.signature = "";
     state.nextAt = now + profile.interval;
+    state.roundStartedAt = now;
+  }
+  const nearestThreat = __tfaiNearestHostile(e, t)?.distance ?? Infinity;
+  const siegeInterrupted =
+    state.plan?.mode === "siegeTurret" &&
+    (He(e, t) ||
+      __tfaiCurrentHazardRisk(e, t) > 0 ||
+      nearestThreat < 155 ||
+      __tfaiAssessLocalCombat(e, t).verdict === "avoid");
+  if (
+    state.plan &&
+    state.plan.lockedUntil > now &&
+    __tfaiPlanValid(e, t, state.plan) &&
+    !He(e, t) &&
+    !siegeInterrupted
+  ) {
+    return state.plan;
   }
   const emergency = He(e, t) || signature !== state.signature;
   const periodic = now >= state.nextAt;
@@ -1621,6 +2771,7 @@ function __tfaiUpdatePlan(e, t) {
     state.plan &&
     __tfaiPlanValid(e, t, state.plan) &&
     profile.switchMargin > 0 &&
+    !siegeInterrupted &&
     next.mode !== state.plan.mode &&
     next.score < state.score + profile.switchMargin
   ) {
@@ -1632,12 +2783,32 @@ function __tfaiUpdatePlan(e, t) {
       method: profile.method,
     };
   }
+  const clicks = __tfaiPreviewClicks(t, 3);
+  const lockSeconds =
+    next.mode === "carry"
+      ? next.carriedKind === "turret"
+        ? 3.2
+        : 6
+      : {
+          contain: 9,
+          siegeTurret: 12,
+          fortify: 8,
+          demolition: 8,
+          electricArc: 8,
+          turret: 1.2,
+          puppet: 1.5,
+          upgradeTurret: 6,
+          loot: 4,
+        }[next.mode] ?? 0;
   next = {
     ...next,
+    clicks,
+    clickKind: next.sourceKind ?? clicks[0]?.kind ?? t.weapon,
     createdAt: now,
     interval: profile.interval,
     horizon: profile.horizon,
     method: profile.method,
+    lockedUntil: now + lockSeconds,
   };
   state.plan = next;
   state.score = next.score;
@@ -1653,7 +2824,13 @@ function __tfaiUpdatePlan(e, t) {
 }
 
 function __tfaiLootMove(e, t, base, plan) {
-  if (!plan || plan.mode !== "loot" || He(e, t)) return null;
+  if (
+    !plan ||
+    !["loot", "roam", "carry", "contain", "retreat"].includes(plan.mode) ||
+    He(e, t)
+  ) {
+    return null;
+  }
   if (
     __tfaiVisibleHostiles(e, t).some(
       (enemy) => Math.hypot(enemy.x - t.x, enemy.y - t.y) < 105,
@@ -1661,14 +2838,19 @@ function __tfaiLootMove(e, t, base, plan) {
   ) {
     return null;
   }
-  const crate = e.crates.find(
-    (candidate) =>
-      candidate.id === plan.crateId && !candidate.taken && candidate.fall <= 0,
-  );
-  if (!crate) return null;
-  let goal = { x: crate.x, y: crate.y };
-  if (!pt(e.maze, t.x, t.y, crate.x, crate.y)) {
-    const path = Zo(e, En(e, t.x, t.y), En(e, crate.x, crate.y));
+  let objective = plan.goal;
+  if (plan.mode === "loot") {
+    const crate = e.crates.find(
+      (candidate) =>
+        candidate.id === plan.crateId && !candidate.taken && candidate.fall <= 0,
+    );
+    if (!crate) return null;
+    objective = { x: crate.x, y: crate.y };
+  }
+  if (!objective) return null;
+  let goal = { x: objective.x, y: objective.y };
+  if (!pt(e.maze, t.x, t.y, objective.x, objective.y)) {
+    const path = Zo(e, En(e, t.x, t.y), En(e, objective.x, objective.y));
     if (path.length > 1) {
       const next = path[1];
       goal = mt(e.maze, next % e.maze.cols, Math.floor(next / e.maze.cols));
@@ -1682,6 +2864,123 @@ function __tfaiLootMove(e, t, base, plan) {
     steer,
     fire: false,
   });
+}
+
+function __tfaiTurretRange(e, turret) {
+  const age = Math.max(0, e.time - (turret.spawnedAt ?? e.time));
+  return Xc(e.maze, age, e.turretRangeGrowthRate);
+}
+
+function __tfaiFindSiegeAngle(e, turret, origin, weapon, tank) {
+  const direct = Math.atan2(turret.y - origin.y, turret.x - origin.x);
+  if (
+    weapon === "laser" ||
+    weapon === "firePool" ||
+    pt(e.maze, origin.x, origin.y, turret.x, turret.y)
+  ) {
+    return direct;
+  }
+  if (weapon === "sray") {
+    for (let step = 0; step < 96; step += 1) {
+      const angle = direct + ((step % 2 === 0 ? 1 : -1) * Math.ceil(step / 2) * Math.PI * 2) / 96;
+      const path = ga(e.maze, origin.x, origin.y, angle, 14);
+      if (Ft(path, turret.x, turret.y, lt + 3)) return angle;
+    }
+    return null;
+  }
+  const meta = it[weapon];
+  if (!meta || meta.speed <= 0) return null;
+  const target = [{ x: turret.x, y: turret.y, vx: 0, vy: 0, slot: -9999 }];
+  const maxSteps = Math.ceil(Math.min(meta.life, 6) / J);
+  const start = _e(e.maze, tank);
+  for (let step = 0; step < 72; step += 1) {
+    const angle = direct + ((step % 2 === 0 ? 1 : -1) * Math.ceil(step / 2) * Math.PI * 2) / 72;
+    if (Kn(e.maze, start.x, start.y, angle, meta.speed, target, tank, maxSteps)) {
+      return angle;
+    }
+  }
+  return null;
+}
+
+function __tfaiSiegeRetreatGoal(e, t, turret) {
+  const safe = __tfaiTurretRange(e, turret) + 62;
+  let best = null;
+  let bestDist = Infinity;
+  for (let row = 0; row < e.maze.rows; row += 1) {
+    for (let col = 0; col < e.maze.cols; col += 1) {
+      const point = mt(e.maze, col, row);
+      const fromTurret = Math.hypot(point.x - turret.x, point.y - turret.y);
+      if (fromTurret < safe || B(e.maze, point.x, point.y, U + 5)) continue;
+      if (!pt(e.maze, point.x, point.y, turret.x, turret.y)) continue;
+      const travel = Math.hypot(point.x - t.x, point.y - t.y);
+      if (travel < bestDist) {
+        bestDist = travel;
+        best = point;
+      }
+    }
+  }
+  return best;
+}
+
+function __tfaiSiegeTurret(e, t, base, plan) {
+  const turret = e.turrets.find((candidate) => candidate.id === plan.targetTurretId && !candidate.dead);
+  if (!turret) return base;
+  const state = __tfaiSiegeState.get(t) ?? {};
+  __tfaiSiegeState.set(t, state);
+  if (state.turretId !== turret.id) {
+    state.turretId = turret.id;
+    state.goal = null;
+    state.angle = null;
+  }
+  const range = __tfaiTurretRange(e, turret);
+  const distance = Math.hypot(t.x - turret.x, t.y - turret.y);
+  if (distance < range + 46) {
+    state.goal ??= __tfaiSiegeRetreatGoal(e, t, turret);
+    const goal = state.goal ?? { x: t.x - (turret.x - t.x), y: t.y - (turret.y - t.y) };
+    const away = Math.atan2(goal.y - t.y, goal.x - t.x);
+    const faceTurret = Math.abs(__tfaiAngleDelta(Math.atan2(turret.y - t.y, turret.x - t.x), t.angle));
+    if (faceTurret < 0.45) {
+      return __tfaiDone(e, t, "siegeTurret", "retreat", "leave-turret-range", base, {
+        throttle: -1,
+        steer: __tfaiSteer(t, Math.atan2(turret.y - t.y, turret.x - t.x)),
+        fire: false,
+      });
+    }
+    return __tfaiDone(e, t, "siegeTurret", "retreat", "find-safe-range", base, {
+      throttle: 1,
+      steer: __tfaiSteer(t, away),
+      fire: false,
+    });
+  }
+  state.goal = null;
+  if (!state.angle || e.time - state.at > 0.22) {
+    state.angle = __tfaiFindSiegeAngle(e, turret, _e(e.maze, t), t.weapon, t);
+    state.at = e.time;
+  }
+  if (state.angle === null) {
+    return __tfaiDone(e, t, "siegeTurret", "hold", "no-direct-or-bank-shot", base, {
+      throttle: 0,
+      steer: 0,
+      fire: false,
+    });
+  }
+  const steer = __tfaiSteer(t, state.angle);
+  const after = __tfaiAfterSteer(t, steer, state.angle);
+  const tolerance = Math.atan2(lt + 4, Math.max(32, distance)) * 0.9;
+  const canDamage = t.weapon === "trueDamage" || (turret.immune ?? 0) <= J;
+  return __tfaiDone(
+    e,
+    t,
+    "siegeTurret",
+    after <= tolerance ? "siege" : "aim",
+    after <= tolerance ? "lock-body-and-fire" : "turn-only-outside-range",
+    base,
+    {
+      throttle: 0,
+      steer,
+      fire: __tfaiReady(t) && canDamage && after <= tolerance,
+    },
+  );
 }
 
 function __tfaiUtility(e, t, base, action) {
@@ -1706,10 +3005,30 @@ function __tfaiApply(e, t, input) {
     t.utilityQueue[0] ?? (ve(t.weapon) ? t.weapon : null);
   // 搜索推演会创建大量临时世界；它们复用克隆时的计划，不重复做完整局势扫描。
   const plan = bo.has(e) ? __tfaiActivePlan(t) : __tfaiUpdatePlan(e, t);
+  const hazardDodge = __tfaiHazardDodge(e, t, input, __tfaiProfile(t));
+  if (hazardDodge) {
+    return __tfaiDone(e, t, "hazard", "dodge", "new-weapon-area", input, hazardDodge);
+  }
   if (!plan) return input;
-  if (plan.mode === "loot") {
+  if (plan.mode === "loot" && !plan.contest) {
     const lootMove = __tfaiLootMove(e, t, input, plan);
     if (lootMove) return lootMove;
+  }
+  if (plan.mode === "roam" || plan.mode === "retreat") {
+    const roamMove = __tfaiLootMove(e, t, input, plan);
+    if (roamMove) return roamMove;
+  }
+  if (plan.mode === "carry") {
+    const carryMove = __tfaiLootMove(e, t, input, plan);
+    if (carryMove) return carryMove;
+  }
+  if (plan.mode === "contain") {
+    const containMove = __tfaiLootMove(e, t, input, plan);
+    if (containMove) return containMove;
+    return input;
+  }
+  if (plan.mode === "siegeTurret") {
+    return __tfaiSiegeTurret(e, t, input, plan);
   }
   if (utility && __tfaiSupportUpgradeSet.has(utility)) {
     const upgraded = __tfaiSupportUpgrade(e, t, input, utility);
@@ -1728,7 +3047,7 @@ function __tfaiApply(e, t, input) {
 
 /* 测试与诊断钩子；不影响正常对局。 */
 const __tfaiInspect = Object.freeze({
-  version: "2026.12.15-ai-strategy-3",
+  version: "2026.12.15-ai-strategy-12",
   applies: (tank) => __tfaiVeteran.has(tank?.aiKind),
   apply: __tfaiApply,
   previewTurret: __tfaiPreviewTurret,
@@ -1739,6 +3058,10 @@ const __tfaiInspect = Object.freeze({
   activePlan: __tfaiActivePlan,
   profiles: __tfaiProfiles,
   debugEnabled: __tfaiDebugEnabled,
+  previewClicks: __tfaiPreviewClicks,
+  assessGameState: __tfaiAssessGameState,
+  assessLocalCombat: __tfaiAssessLocalCombat,
+  containmentTarget: __tfaiContainmentTarget,
 });
 
 export { __tfaiInspect as __tankFortAI };

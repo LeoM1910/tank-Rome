@@ -1,4 +1,4 @@
-import * as engine from "../assets/ai-CTuJcFfW.js";
+import * as engine from "../assets/ai-CTuJcFfW.js?v=12";
 
 const resultNode = document.querySelector("#result");
 const lines = [];
@@ -56,6 +56,7 @@ function world(seed = 19) {
     mines: [],
     smokes: [],
     electricArcs: [],
+    firePools: [],
   };
 }
 
@@ -86,6 +87,7 @@ function openWorld() {
     mines: [],
     smokes: [],
     electricArcs: [],
+    firePools: [],
   };
 }
 
@@ -99,7 +101,7 @@ function baseInput(overrides = {}) {
 
 try {
   const api = engine.__tankFortAI;
-  check("strategy hook is exported", api?.version === "2026.12.15-ai-strategy-3");
+  check("strategy hook is exported", api?.version === "2026.12.15-ai-strategy-12");
 
   {
     const w = world();
@@ -346,7 +348,7 @@ try {
 
   {
     const w = world();
-    const bot = tank(0, 140, 140, 0, { weapon: "turret", ammo: 2 });
+    const bot = tank(0, 140, 140, 0, { weapon: "turret", ammo: 2, shield: 2 });
     w.tanks = [bot, tank(1, 300, 160, Math.PI, { aiKind: "elite" })];
     let bestHeading = 0;
     let bestScore = -Infinity;
@@ -414,7 +416,7 @@ try {
       const w = openWorld();
       w.time = 5;
       const bot = tank(0, 100, 100, 0, { aiKind: kind, weapon: "shell" });
-      w.tanks = [bot, tank(1, 380, 380, Math.PI, { aiKind: "elite" })];
+      w.tanks = [bot, tank(1, 380, 380, Math.PI, { aiKind: "elite", shield: 2 })];
       const first = api.updatePlan(w, bot);
       w.time = 5.4;
       const middle = api.updatePlan(w, bot);
@@ -461,7 +463,7 @@ try {
       w.turrets = [
         { id: 8, owner: 0, x: 154, y: 140, weapon: "shell", dead: false },
       ];
-      w.tanks = [bot, tank(1, 380, 380, Math.PI, { aiKind: "elite" })];
+      w.tanks = [bot, tank(1, 380, 380, Math.PI, { aiKind: "elite", shield: 2 })];
       return { w, bot };
     };
     const awakenedWorld = makeWorld("awakened");
@@ -480,6 +482,100 @@ try {
         alpha.sequence.includes("upgrade:smoke") &&
         alpha.score > awakened.score,
       JSON.stringify(alpha),
+    );
+  }
+
+  {
+    const clicks = api.previewClicks(
+      { weapon: "gatling", ammo: 10, utilityQueue: ["freeze", "smoke"] },
+      3,
+    );
+    check(
+      "click preview expands queue head before main weapon",
+      clicks.map((item) => item.kind).join(",") === "freeze,smoke,gatling" &&
+        clicks[0].queueAfter === 1 &&
+        clicks[1].queueAfter === 0,
+      JSON.stringify(clicks),
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 100, 200, 0, { aiKind: "alpha", shield: 2 });
+    w.tanks = [bot];
+    w.firePools = [
+      { id: 1, x: 180, y: 200, vx: -90, vy: 0, radius: 25, owner: 1, dead: false },
+    ];
+    const decision = api.apply(
+      w,
+      bot,
+      baseInput({ throttle: 1, steer: 0, fire: true }),
+    );
+    check(
+      "area-hazard reflex evades an approaching fire pool",
+      decision.fire === false &&
+        (decision.throttle < 0 || Math.abs(decision.steer) > 0),
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    w.turretRangeGrowthRate = 3;
+    const bot = tank(0, 130, 100, 0, { aiKind: "alpha", shield: 0 });
+    const enemy = tank(1, 270, 100, Math.PI, { aiKind: "elite", shield: 2 });
+    w.tanks = [bot, enemy];
+    w.turrets = [
+      {
+        id: 42,
+        owner: 1,
+        x: 220,
+        y: 100,
+        weapon: "freeze",
+        spawnedAt: 0,
+        dead: false,
+      },
+    ];
+    const local = api.assessLocalCombat(w, bot, api.assessGameState(w, bot));
+    const plan = api.updatePlan(w, bot);
+    check(
+      "shieldless AI avoids a locally losing turret fight",
+      local.verdict === "avoid" && plan.mode !== "engage",
+      `${JSON.stringify(local.verdict)} ${JSON.stringify(plan.mode)}`,
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 100, 100, 0, { aiKind: "awakened" });
+    const enemy = tank(1, 180, 100, Math.PI, { aiKind: "elite" });
+    w.tanks = [bot, enemy];
+    w.crates = [
+      { id: 91, x: 135, y: 100, weapon: "shield", taken: false, fall: 0, expire: 15 },
+    ];
+    const plan = api.updatePlan(w, bot);
+    check(
+      "close crate race records both ETAs and becomes a contest",
+      plan.mode === "loot" &&
+        plan.contest === true &&
+        Number.isFinite(plan.enemyEta),
+      JSON.stringify(plan),
+    );
+  }
+
+  {
+    const w = openWorld();
+    const bot = tank(0, 100, 100, 0, { aiKind: "strengthened" });
+    w.tanks = [bot, tank(1, 430, 430, Math.PI, { aiKind: "elite" })];
+    const safe = api.turretScore(w, bot, { x: 90, y: 90 }, "growth");
+    const forward = api.turretScore(w, bot, { x: 270, y: 270 }, "growth");
+    check(
+      "growth turret scoring prefers the safe rear over the forward zone",
+      safe > forward,
+      `safe=${safe}, forward=${forward}`,
     );
   }
 } catch (error) {
