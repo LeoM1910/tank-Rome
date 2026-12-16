@@ -1,4 +1,4 @@
-import * as engine from "../assets/ai-CTuJcFfW.js?v=12";
+import * as engine from "../assets/ai-CTuJcFfW.js?v=13";
 
 const resultNode = document.querySelector("#result");
 const lines = [];
@@ -101,7 +101,7 @@ function baseInput(overrides = {}) {
 
 try {
   const api = engine.__tankFortAI;
-  check("strategy hook is exported", api?.version === "2026.12.15-ai-strategy-12");
+  check("strategy hook is exported", api?.version === "2026.12.16-ai-strategy-13");
 
   {
     const w = world();
@@ -241,14 +241,56 @@ try {
   }
 
   {
-    const w = world(5);
+    const w = openWorld();
+    w.time = 5;
     const bot = tank(0, 100, 200, 0, { weapon: "firePool", ammo: 1 });
-    const enemy = tank(1, 300, 200, 0, { aiKind: "elite" });
+    const enemy = tank(1, 410, 200, Math.PI, { aiKind: "elite" });
     w.tanks = [bot, enemy];
     const decision = api.apply(w, bot, baseInput({ throttle: 0.2, steer: 0 }));
     check(
-      "firePool fires through cover along an intercept line",
-      decision.fire === true && Math.abs(decision.steer) < 0.35,
+      "firePool holds its charge until close enough to land the first burn",
+      decision.fire === false && decision.throttle > 0,
+      JSON.stringify(decision),
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const probe = tank(1, 0, 200, Math.PI, { aiKind: "elite" });
+    const commit = api.firePoolCommitRange(probe);
+    const bot = tank(0, 100, 200, 0, { weapon: "firePool", ammo: 1 });
+    const enemy = tank(1, 100 + commit - 8, 200, Math.PI, { aiKind: "elite" });
+    w.tanks = [bot, enemy];
+    const decision = api.apply(w, bot, baseInput({ throttle: 0.2, steer: 0 }));
+    check(
+      "firePool fires immediately once the target is inside commit range",
+      commit > 80 &&
+        decision.fire === true &&
+        Math.abs(decision.steer) < 0.02,
+      `commit=${commit} ${JSON.stringify(decision)}`,
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 100, 200, 0, { aiKind: "alpha", weapon: "shell" });
+    const enemy = tank(1, 154, 200, Math.PI, {
+      aiKind: "elite",
+      weapon: "firePool",
+      ammo: 1,
+    });
+    w.tanks = [bot, enemy];
+    const decision = api.apply(
+      w,
+      bot,
+      baseInput({ throttle: 1, steer: 0, fire: true }),
+    );
+    check(
+      "enemy-held firePool creates a predictive no-touch buffer",
+      decision.fire === false &&
+        (decision.throttle < 0 || Math.abs(decision.steer) > 0),
       JSON.stringify(decision),
     );
   }
@@ -576,6 +618,108 @@ try {
       "growth turret scoring prefers the safe rear over the forward zone",
       safe > forward,
       `safe=${safe}, forward=${forward}`,
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 40, 350, Math.PI, {
+      weapon: "shell",
+      utilityQueue: ["freeze"],
+    });
+    w.turrets = [
+      { id: 31, owner: 0, x: 400, y: 40, weapon: "shell", spawnedAt: 5, dead: false },
+    ];
+    w.tanks = [bot, tank(1, 460, 440, Math.PI, { aiKind: "elite" })];
+    const plan = api.updatePlan(w, bot);
+    const decision = api.apply(w, bot, baseInput({ throttle: 0, steer: 0, fire: false }));
+    check(
+      "support upgrade becomes a travel task for a distant owned turret",
+      plan.mode === "upgradeTurret" &&
+        plan.sourceKind === "freeze" &&
+        plan.targetTurretId === 31 &&
+        decision.throttle > 0 &&
+        decision.fire === false,
+      `${JSON.stringify(plan)} ${JSON.stringify(decision)}`,
+    );
+  }
+
+  for (const weapon of ["fragment", "gatling", "laser", "sray", "ricochet"]) {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 40, 300, 0, {
+      weapon,
+      ammo: weapon === "gatling" ? 10 : 1,
+    });
+    w.turrets = [
+      { id: 41, owner: 0, x: 360, y: 300, weapon: "shell", spawnedAt: 5, dead: false },
+    ];
+    w.tanks = [bot, tank(1, 450, 40, Math.PI, { aiKind: "elite", shield: 2 })];
+    const plan = api.updatePlan(w, bot);
+    const decision = api.apply(w, bot, baseInput({ throttle: 1, steer: 1, fire: false }));
+    check(
+      `${weapon} is aimed at an owned turret to upgrade it`,
+      plan.mode === "upgradeTurret" &&
+        plan.sourceKind === weapon &&
+        decision.fire === true &&
+        Math.abs(decision.steer) < 0.02,
+      `${JSON.stringify(plan)} ${JSON.stringify(decision)}`,
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 100, 100, 0, { aiKind: "alpha", ammo: 1 });
+    const enemy = tank(1, 420, 380, Math.PI, { aiKind: "elite", shield: 1 });
+    w.turretRangeGrowthRate = 3;
+    w.tanks = [bot, enemy];
+    w.turrets = [
+      { id: 51, owner: 0, x: 190, y: 100, weapon: "shell", spawnedAt: 5, dead: false },
+      {
+        id: 52,
+        owner: 1,
+        x: 320,
+        y: 380,
+        weapon: "gatling",
+        spawnedAt: 5,
+        dead: false,
+      },
+    ];
+    const goal = api.deployGoal(w, bot, "turret");
+    const separation = goal
+      ? Math.hypot(goal.x - 190, goal.y - 100)
+      : 0;
+    const exposed = api.turretScore(w, bot, { x: 320, y: 380 }, "combat");
+    const covered = api.turretScore(w, bot, { x: 110, y: 110 }, "combat");
+    check(
+      "second-turret planning keeps a real crossfire gap",
+      goal && separation >= 92,
+      `goal=${JSON.stringify(goal)} separation=${separation}`,
+    );
+    check(
+      "turret-site scoring rejects a spot inside hostile turret coverage",
+      covered > exposed,
+      `covered=${covered} exposed=${exposed}`,
+    );
+  }
+
+  {
+    const w = openWorld();
+    w.time = 5;
+    const bot = tank(0, 100, 100, 0, { aiKind: "alpha" });
+    w.tanks = [bot, tank(1, 430, 430, Math.PI, { aiKind: "elite" })];
+    const opportunities = api.collectOpportunities(w, bot);
+    const plan = api.updatePlan(w, bot);
+    const move = api.apply(w, bot, baseInput({ throttle: 0, steer: 0, fire: false }));
+    check(
+      "no opportunistic target never falls back to idle spinning",
+      !opportunities.some((item) => item.mode === "idle") &&
+        plan.mode === "roam" &&
+        plan.goal &&
+        move.throttle > 0,
+      `${JSON.stringify(plan)} ${JSON.stringify(move)}`,
     );
   }
 } catch (error) {
